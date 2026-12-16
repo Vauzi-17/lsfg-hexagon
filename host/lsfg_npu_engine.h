@@ -2,7 +2,7 @@
 
 // lsfg_npu_engine.h: the client of the flow engine's per-frame pipeline on the compute DSP (the remote interface
 // "thorflow", its DSP side libthorflow_skel.so). One call per game frame runs LSFG's alpha, beta, gamma and delta; the
-// engine keeps the history (frames n-1 and n-2) in its own VTCM from open to close.
+// engine keeps frame history in VTCM with an 8 MB lease and backs it with DDR with a 4 MB lease.
 //
 // Memory: every image is in shared memory from the provider's mem_alloc. The seven flow inputs are mapped as one input
 // region, [lowest mip byte, end of the highest), and the outputs as one output region; the two must not overlap. The

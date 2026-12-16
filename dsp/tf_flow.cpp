@@ -660,19 +660,6 @@ inline void vcopy_128_l2(uint8_t* __restrict d, const uint8_t* __restrict s, siz
   if (i < n) memcpy(d + i, s + i, n - i);
 }
 
-uint32_t query_vtcm_budget(uint32_t cap) {
-  constexpr uint32_t MB = 1u << 20;
-  unsigned int total = 0, avail = 0;
-  const int qrc = HAP_compute_res_query_VTCM(0, &total, nullptr, &avail, nullptr);
-  uint32_t budget = 8 * MB;
-  if (qrc == 0 && total > 0) {
-    budget = total >= 8 * MB ? 8 * MB : (total >= 4 * MB ? 4 * MB : 0u);
-    if (budget == 8 * MB && avail > 0 && avail < 8 * MB && avail >= 4 * MB) budget = 4 * MB;
-  }
-  if (cap > 0 && cap < budget) budget = cap >= 8 * MB ? 8 * MB : (cap >= 4 * MB ? 4 * MB : 0u);
-  return budget;
-}
-
 int frame_open(tf_flow* f) {
   f->frame_mode = 1;
   f->al = (AlphaLevel*)tf_alloc(sizeof(AlphaLevel) * NL);
@@ -728,22 +715,11 @@ int frame_open(tf_flow* f) {
   if (seen != ((1u << NL) - 1 | 1u << 8)) return TF_ERR_ARGS;
   for (int k = 0; k < NB; k++)   // the mask sizes the chains expect = the pools' floor sizes
     if (f->lv[k].wm != (f->lv[0].w >> k) || f->lv[k].hm != (f->lv[0].h >> k)) return TF_ERR_ARGS;
-  // Acquire VTCM first so we know whether we have 8 MB (two 4 MB pages, unchanged) or 4 MB (single 4 MB page).
+  // Choose the layout from the actual lease. The 8 MB layout uses two logical 4 MB halves.
   const uint32_t MB = 1u << 20, PAGE = 4 * MB;
-  const uint32_t budget = query_vtcm_budget(f->vtcm_cap);
-  if (budget < 4 * MB) return TF_ERR_VTCM;
-  memset(&f->fv, 0, sizeof(f->fv));
-  f->fv.no_clear = 1;
-  uint32_t TOTAL = 8 * MB;
-  if (budget >= 8 * MB) {
-    if (tf_vtcm_acquire(&f->fv, 8 * MB, 20000) != 0) {
-      if (tf_vtcm_acquire(&f->fv, 4 * MB, 20000) != 0) return TF_ERR_VTCM;
-      TOTAL = 4 * MB;
-    }
-  } else {
-    if (tf_vtcm_acquire(&f->fv, 4 * MB, 20000) != 0) return TF_ERR_VTCM;
-    TOTAL = 4 * MB;
-  }
+  const int acquire_rc = tf_frame_vtcm_acquire(&f->fv, f->vtcm_cap);
+  if (acquire_rc) return acquire_rc;
+  const uint32_t TOTAL = f->fv.size;
   f->vt = (uint8_t*)f->fv.ptr;
   f->vtcm_4m = 0;
   f->vtcm_co0_ovl = 0;
@@ -757,7 +733,7 @@ int frame_open(tf_flow* f) {
   auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127) & ~(size_t)127); return r; };
 
   if (TOTAL >= 8 * MB) {
-    // 8 MB VTCM layout (two 4 MB pages, unchanged)
+    // 8 MB VTCM layout (two 4 MB halves, unchanged)
     for (int k = 0; k < 3; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
     if (o > PAGE) return TF_ERR_NOMEM;
     // every region a level-0 chain reads (its pyramids, mask pair image, coarse fields, gather targets) in ONE
@@ -1448,8 +1424,11 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   }
   vneed += (uint32_t)f->threads * GDST_PER_WORKER * 128;   // the gather targets of every worker, at the end
   const uint32_t mb = 1u << 20;
-  if (cfg[TFE_CFG_PIPELINE] != TFE_PIPE_FRAME && vneed > 4 * mb && query_vtcm_budget(f->vtcm_cap) <= 4 * mb) {
-    // 4 MB VTCM fallback for legacy TFE_PIPE_FLOW: lay out every level from 0 (disables overlap0)
+  const bool frame = cfg[TFE_CFG_PIPELINE] == TFE_PIPE_FRAME;
+  const uint32_t budget = frame ? 0 : tf_vtcm_budget(f->vtcm_cap);
+  if (!frame && !budget) { tf_flow_close(f); return TF_ERR_VTCM; }
+  if (!frame && vneed > budget) {
+    // If the legacy flow exceeds its budget, reuse the same space for each level (disables overlap0).
     vneed = 0;
     for (int L = 0; L < NL; L++) {
       Level& lv = f->lv[L];
@@ -1465,9 +1444,10 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
       if (o > vneed) vneed = o;
     }
     vneed += (uint32_t)f->threads * GDST_PER_WORKER * 128;
+    if (vneed > budget) { tf_flow_close(f); return TF_ERR_NOMEM; }
   }
   f->vtcm_need = vneed <= 4 * mb ? 4 * mb : 8 * mb;
-  if (cfg[TFE_CFG_PIPELINE] == TFE_PIPE_FRAME) {   // its own VTCM layout, held from here to close
+  if (frame) {   // its own VTCM layout, held from here to close
     const int rf = frame_open(f);
     if (rf) { tf_flow_close(f); return rf; }
     vneed = f->vtcm_need;

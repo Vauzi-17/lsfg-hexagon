@@ -89,20 +89,16 @@ extern "C" int tf_power(void* ctx, int mode_bits, int64_t* rc_out) {
   return rc_hvx ? rc_hvx : rc_dcvs;
 }
 
-static unsigned int vtcm_try_acquire(compute_res_attr_t* a, unsigned int size, unsigned char single_page, int no_clear,
-                                     unsigned int timeout_us) {
-  if (HAP_compute_res_attr_init(a) != 0) return 0;
-  if (HAP_compute_res_attr_set_vtcm_param(a, size, single_page) != 0) return 0;
-  if (no_clear) HAP_compute_res_attr_set_vtcm_clear_on_release(a, 0);   // best effort (unsupported: ignored)
-  return HAP_compute_res_acquire(a, timeout_us);
-}
-
 extern "C" int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeout_us) {
   if (v->ctx) return TF_ERR_STATE;
   compute_res_attr_t a;
   const uint64_t t0 = tf_ticks();
-  unsigned int ctx = vtcm_try_acquire(&a, size, 1, v->no_clear, timeout_us);
-  if (!ctx) ctx = vtcm_try_acquire(&a, size, 0, v->no_clear, timeout_us);   // multi-page fallback (e.g. 4 MB VTCM backed by smaller pages)
+  if (HAP_compute_res_attr_init(&a) != 0) return TF_ERR_VTCM;
+  // An HVX gather region cannot cross a page boundary (V73 HVX manual, section 6.5).
+  // The layout knows the sizes of its regions, but cannot inspect arbitrary page splits.
+  if (HAP_compute_res_attr_set_vtcm_param(&a, size, 1) != 0) return TF_ERR_VTCM;
+  if (v->no_clear) HAP_compute_res_attr_set_vtcm_clear_on_release(&a, 0);
+  const unsigned int ctx = HAP_compute_res_acquire(&a, timeout_us);
   const uint64_t t1 = tf_ticks();
   v->acquire_ticks = t1 - t0;
   if (!ctx) return TF_ERR_VTCM;
@@ -111,6 +107,28 @@ extern "C" int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeo
   v->size = size;
   if (!v->ptr) { HAP_compute_res_release(ctx); v->ctx = 0; v->size = 0; return TF_ERR_VTCM; }
   return 0;
+}
+
+extern "C" uint32_t tf_vtcm_budget(uint32_t cap) {
+  constexpr uint32_t MB = 1u << 20;
+  unsigned int total = 0, avail = 0;
+  uint32_t budget = cap ? cap : 8 * MB;
+  if (HAP_compute_res_query_VTCM(0, &total, nullptr, &avail, nullptr) == 0) {
+    if (total && total < budget) budget = total;
+    // Availability is a snapshot. If even the minimum looks busy, let acquisition wait for it.
+    if (avail >= 4 * MB && avail < budget) budget = avail;
+  }
+  return budget >= 8 * MB ? 8 * MB : (budget >= 4 * MB ? 4 * MB : 0u);
+}
+
+extern "C" int tf_frame_vtcm_acquire(tf_vtcm* v, uint32_t cap) {
+  constexpr uint32_t MB = 1u << 20;
+  const uint32_t budget = tf_vtcm_budget(cap);
+  if (!budget) return TF_ERR_VTCM;
+  v->no_clear = 1;
+  const int rc = tf_vtcm_acquire(v, budget, 20000);
+  // Retry a smaller layout, keeping the same page constraint.
+  return rc == TF_ERR_VTCM && budget == 8 * MB ? tf_vtcm_acquire(v, 4 * MB, 20000) : rc;
 }
 
 extern "C" int tf_vtcm_release(tf_vtcm* v) {
