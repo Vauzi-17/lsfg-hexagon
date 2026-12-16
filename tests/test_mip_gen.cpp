@@ -793,6 +793,30 @@ void test_vtcm_layout_math() {
   }
 }
 
+void test_hold_agreement() {
+  auto ctx = std::make_unique<tf_gen::GenCtx>();
+  const uint8_t a[4] = {255, 255, 255, 0};
+  uint8_t b[4] = {255, 255, 255, 255};
+  ctx->prev = a;
+  ctx->cur = b;
+  ctx->bac_exp_lut8 = tf_bac::kBacRun4V2.exp_lut;
+  for (int c = 0; c < 3; ++c) {
+    for (int d = 0; d <= 255; ++d) {
+      b[c] = static_cast<uint8_t>(255 - d);
+      for (int w = 0; w <= 255; ++w) {
+        const uint8_t weight = static_cast<uint8_t>(w);
+        uint8_t px[4] = {0, 0, 0, 71};
+        tf_gen::bac_blend_scalar_px(*ctx, 0, 0, &weight, px);
+        const int eff = d ? (w * ctx->bac_exp_lut8[d] * 257 + 32768) >> 16 : std::min(255, 17 * w / 16);
+        // The other two channels interpolate from black to white, exposing the exact effective weight.
+        CHECK(px[(c + 1) % 3] == eff && px[(c + 2) % 3] == eff && px[3] == 71,
+              "hold c=%d delta=%d mask=%d expected=%d", c, d, w, eff);
+      }
+    }
+    b[c] = 255;
+  }
+}
+
 void test_bacteria_hvx() {
   const int W = 320, H = 180, threads = 4;
   const int qw = W >> 2, qh = H >> 2;
@@ -1118,6 +1142,7 @@ int main() {
   test_gen_case("pan_hud_720p_t2_3",       1280,  720,  64, 320, 180, 2.0f / 3.0f,  1.25f, PAT_PAN_HUD,           4, VTCM_ARENA);
 
   std::printf("\n=== BacterIA V2 (bacteria_hvx_v2.h + fused gen) Verification ===\n");
+  test_hold_agreement();
   test_bacteria_hvx();
 
   std::printf("\n=== Full-4MB VTCM Generate Init Verification ===\n");

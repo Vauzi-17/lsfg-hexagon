@@ -55,8 +55,10 @@ of `lsfg_npu_pipe_t2_set_cb`. It posts each frame with `lsfg_npu_pipe_t2_post` a
 
 Both tiers also support optional neural HUD hold via the BacterIA model (`LSFG_NPU_PLAN_BACTERIA`, MIT — see
 `LICENSES/BacterIA-MIT.txt`). In Tier 2, `lsfg_npu_pipe_set_bacteria` enables fused HUD-hold blending inside the NPU's
-generate pass; in Tier 1, apps can supply quarter-resolution packed inputs (`x->bac_in`/`x->bac_out`) to receive the
-16-level HUD hold mask (`w4`) from the same worker thread.
+generate pass. In Tier 1, apps supply packed inputs (`x->bac_in`/`x->bac_out`) to receive an 8-bit HUD hold mask
+(`w4`) at one quarter of the width and height. To match Tier 2, bilinearly interpolate the mask first. Where the
+two source RGB triplets are identical, add one sixteenth of the rounded mask byte (integer division), saturating
+at 255. Leave the existing difference gate and generated alpha intact. The mask and recurrent state do not change.
 
 The first use with a new `Lossless.dll` takes 2 to 3 seconds. If the NPU has no answer for a frame, the app decides what to show.
 

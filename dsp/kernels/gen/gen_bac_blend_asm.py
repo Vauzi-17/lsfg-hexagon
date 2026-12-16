@@ -10,13 +10,10 @@ Replaces vgather(exp_lut_w) + 32-bit vmpyie + Wuw_vmpy with:
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-GEN_DIR = Path("/mnt/c/Users/danie/Desktop/Utilities/Thor Workspace/staging/lsfg-hexagon-e/dsp/kernels/gen")
-sys.path.insert(0, str(GEN_DIR))
-import hvx_sched as hs  # noqa: E402
-from hvx_sched import Block, best  # noqa: E402
+import hvx_sched as hs
+from hvx_sched import Block, best
 
 # Verified Hexagon V73 unit rules (probed with clang-18 -mv73):
 hs.KINDS["vlut"] = (2, 0, 1, 1, 1, 0, 0)
@@ -119,8 +116,17 @@ def build_bac_blend32():
     u16 = g.unpack_ub(w_rot)
     wup_h = g.shuffvdd(u16.lo, u16.lo, "r6").lo   # r6 = -2 => lo = [w0,w0, w1,w1, ..., w31,w31]
 
-    # 4. Exact w_eff = (w_up * gate * 257 + 32768) >> 16 == (x + 128 + (x >> 8)) >> 8 (0/65026 diffs!)
-    xh = g.mpyi_h(wup_h, gate_h)
+    # Use all three source bytes for the decision. The input alpha was masked out in dab.
+    same = hs.S(g._id("q"), "q")
+    zero = g.xor(dab, dab)
+    g.op("alu", f"{same} = vcmp.eq({dab}.w,{zero}.w)", [same], [dab, zero])
+    extra = g.lsr_uh(wup_h, "r4")
+    strong = g.a2(".ub = vadd({a}.ub,{b}.ub):sat", wup_h, extra)
+    selected = g.v()
+    g.op("alu", f"{selected} = vmux({same},{strong},{wup_h})", [selected], [same, strong, wup_h])
+
+    # 4. Exact w_eff = (selected * gate * 257 + 32768) >> 16 == (x + 128 + (x >> 8)) >> 8 (0/65026 diffs!)
+    xh = g.mpyi_h(selected, gate_h)
     w_eff = g.lsr_uh(g.add_h(g.add_h(xh, c128_h), g.lsr_uh(xh, "r8")), "r8")
 
     # 5. Replicate w_eff & (255 - w_eff) across all 4 bytes of each pixel word -> single vmpa RGBA8 blend!
@@ -144,6 +150,7 @@ def main() -> None:
         g,
         windows=(25, 45, 75, 110),
         limits=(32, 30, 28, 26, 24, 20),
+        qregs=(0,),
     )
     pre = [
         "r0 = #0; r1 = #1; r2 = #2; r3 = #3",
@@ -151,7 +158,7 @@ def main() -> None:
         "r9 = #16",
     ]
     extra = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r8", "r9"]
-    clob = CLOB + extra + ["memory"]
+    clob = CLOB + extra + ["q0", "memory"]
     body = [f'"{{ {x} }}\\n"' for x in pre] + [f'"{x}\\n"' for x in lines]
     fn = (
         f"// {sum(o.n for p in packets for o in p)} instructions in {len(lines)} packets (schedule {how})\n"
@@ -159,7 +166,7 @@ def main() -> None:
         "                                 const HVX_Vector* wup_128, int rot_bytes, const HVX_Vector* bt) {\n"
         "  __asm__ volatile(\n      "
         + "\n      ".join(body)
-        + '\n      : \n      : [out] "r"(out_v), [prev] "r"(prev_v), [cur] "r"(cur_v), '
+        + '\n      :\n      : [out] "r"(out_v), [prev] "r"(prev_v), [cur] "r"(cur_v), '
         '[wup] "r"(wup_128), [rot] "r"(rot_bytes), [bt] "r"(bt)\n      : '
         + ", ".join(f'"{c}"' for c in clob)
         + ");\n}\n"

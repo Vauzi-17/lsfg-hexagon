@@ -24,6 +24,7 @@
 #include "bac_conv_asm.h"
 #endif
 #include "bacteria_weights_run4_v2.h"
+#include "bac_hold.h"
 
 namespace tf_bac {
 
@@ -907,8 +908,10 @@ static inline void bac_v2_blend_band(const BacCtxV2& C, int qy0, int qy1, int wo
         const HVX_VectorPair pa0 = Q6_Wuh_vzxt_Vub(avg0), pm0 = Q6_Wuh_vzxt_Vub(vm0);
         const HVX_VectorPair pa1 = Q6_Wuh_vzxt_Vub(avg1), pm1 = Q6_Wuh_vzxt_Vub(vm1);
 
-        auto blend32 = [&](HVX_Vector w_up, HVX_Vector gate, HVX_Vector vm,
+        auto blend32 = [&](HVX_Vector w_up, HVX_Vector dm, HVX_Vector gate, HVX_Vector vm,
                            HVX_VectorPair p_avg, HVX_VectorPair p_m) -> HVX_Vector {
+          const HVX_Vector raised = Q6_Vub_vadd_VubVub_sat(w_up, Q6_Vuw_vlsr_VuwR(w_up, 4));
+          w_up = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(dm, Q6_V_vzero()), raised, w_up);
           const HVX_Vector wg = Q6_Vw_vmpyie_VwVuh(w_up, gate);
           const HVX_Vector w_eff = Q6_Vuw_vlsr_VuwR(Q6_Vw_vadd_VwVw(Q6_Vw_vmpyie_VwVuh(wg, c257), c32768), 16);
           const HVX_Vector inv_w = Q6_Vw_vsub_VwVw(c255, w_eff);
@@ -929,8 +932,8 @@ static inline void bac_v2_blend_band(const BacCtxV2& C, int qy0, int qy1, int wo
           return Q6_V_vor_VV(blended, Q6_V_vand_VV(vm, mask_a));
         };
 
-        *(HVX_UVector*)(mr + (size_t)x * 4u)        = blend32(Q6_V_lo_W(wup_w), gd[0], vm0, pa0, pm0);
-        *(HVX_UVector*)(mr + (size_t)(x + 32) * 4u) = blend32(Q6_V_hi_W(wup_w), gd[1], vm1, pa1, pm1);
+        *(HVX_UVector*)(mr + (size_t)x * 4u)        = blend32(Q6_V_lo_W(wup_w), d20, gd[0], vm0, pa0, pm0);
+        *(HVX_UVector*)(mr + (size_t)(x + 32) * 4u) = blend32(Q6_V_hi_W(wup_w), d21, gd[1], vm1, pa1, pm1);
       }
 #endif
       for (; x < W; x++) {
@@ -944,7 +947,7 @@ static inline void bac_v2_blend_band(const BacCtxV2& C, int qy0, int qy1, int wo
         int db = aB - bB; if (db < 0) db = -db;
         const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
         const int gate = (int)C.P->exp_lut[dm];
-        const int w_eff = (w_up * gate * 257 + 32768) >> 16;
+        const int w_eff = (hold_weight(w_up, dm) * gate * 257 + 32768) >> 16;
         if (!w_eff) continue;
         const int iw = 255 - w_eff;
         const int avgR = (aR + bR + 1) >> 1;

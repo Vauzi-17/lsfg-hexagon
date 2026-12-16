@@ -30,6 +30,7 @@
 #include "bac_blend_asm.h"
 #endif
 #include "rot_rgba_hvx.h"
+#include "bac_hold.h"
 
 namespace tf_gen {
 
@@ -1076,7 +1077,7 @@ static inline void bac_blend_scalar_px(const GenCtx& C, int x, int y, const uint
   int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
   const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
   const int gate = (int)C.bac_exp_lut8[dm];
-  const int w_eff = (w_up * gate * 257 + 32768) >> 16;
+  const int w_eff = (tf_bac::hold_weight(w_up, dm) * gate * 257 + 32768) >> 16;
   if (!w_eff) return;
   const int iw = 255 - w_eff;
   const int avgR = ((int)ap[0] + (int)bp[0] + 1) >> 1;
@@ -1118,7 +1119,7 @@ static inline void bac_blend_host_px(const GenCtx& C, const GenStrip& st, int x,
   int db = (int)ap[2] - (int)bp[2]; if (db < 0) db = -db;
   const int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
   const int gate = (int)C.bac_exp_lut8[dm];
-  const int w_eff = (w_up * gate * 257 + 32768) >> 16;
+  const int w_eff = (tf_bac::hold_weight(w_up, dm) * gate * 257 + 32768) >> 16;
   if (!w_eff) return;
   const int iw = 255 - w_eff;
   const int avgR = ((int)ap[0] + (int)bp[0] + 1) >> 1;
