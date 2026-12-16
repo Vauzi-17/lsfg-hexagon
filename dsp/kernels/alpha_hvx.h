@@ -194,6 +194,7 @@ static inline void deal_row(const uint8_t* src, int w1, uint8_t* out, int pso, i
 struct AlphaIO {
   const uint8_t* mip; int mip_stride;       // mip rows (bytes)
   uint8_t* pad;                             // pass0's padded planar image of the level (VTCM) or null
+  uint8_t* pad_ddr;                         // optional DDR mirror of pad (4 MB VTCM mode; null on 8 MB)
   uint8_t* half[2]; int half_stride;        // the service's 4-channel NHWC rows (feat<l>a, feat<l>b) or null
 };
 
@@ -299,6 +300,10 @@ static inline void alpha_band(const AlphaLevel& L, const AlphaIO& io, AlphaBand&
     if (y0 == 0) for (int r = 0; r < M; r++) for (int g = 0; g < 2; g++) memset(io.pad + g * G.plane + (size_t)r * G.rsw, 255, G.rsw);
     if (y1 == L.h2) for (int r = L.h2 + M; r < L.h2 + 2 * M; r++) for (int g = 0; g < 2; g++) memset(io.pad + g * G.plane + (size_t)r * G.rsw, 255, G.rsw);
   }
+  if (io.pad_ddr) {
+    if (y0 == 0) for (int r = 0; r < M; r++) for (int g = 0; g < 2; g++) memset(io.pad_ddr + g * G.plane + (size_t)r * G.rsw, 255, G.rsw);
+    if (y1 == L.h2) for (int r = L.h2 + M; r < L.h2 + 2 * M; r++) for (int g = 0; g < 2; g++) memset(io.pad_ddr + g * G.plane + (size_t)r * G.rsw, 255, G.rsw);
+  }
   for (int y = y0; y < y1; y++) {
     if (y == y0 || (y - y0) % ALPHA_BATCH == 0) {
       const int yb = y + ALPHA_BATCH < y1 ? y + ALPHA_BATCH : y1;
@@ -312,6 +317,9 @@ static inline void alpha_band(const AlphaLevel& L, const AlphaIO& io, AlphaBand&
       const uint8_t* s = B.out + g * ps2;
       if (io.pad) {
         pad_row((uint32_t*)(io.pad + g * G.plane + (size_t)(y + M) * G.rsw), s, L.w2);
+      }
+      if (io.pad_ddr) {
+        pad_row((uint32_t*)(io.pad_ddr + g * G.plane + (size_t)(y + M) * G.rsw), s, L.w2);
       }
       if (io.half[g]) {
         uint8_t* d = io.half[g] + (size_t)y * io.half_stride;

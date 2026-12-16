@@ -137,9 +137,9 @@ struct tf_flow {
   int64_t* prof; int prof_cap; volatile int prof_n; int prof_disp; uint64_t prof_t0; tf_task_fn prof_fn;
   // the frame call as ONE dispatch over a dependency graph (dag_loop). Task i completes group
   // dg_grp[i] and may start once every group in dg_dep[i] is complete (grp_done[g] == grp_total[g]).
-  int dg_grp[TF_MAX_TASKS], dg_nd[TF_MAX_TASKS], dg_dep[TF_MAX_TASKS][6];
-  int grp_total[48];
-  volatile int grp_done[48];
+  int dg_grp[TF_MAX_TASKS], dg_nd[TF_MAX_TASKS], dg_dep[TF_MAX_TASKS][8];
+  int grp_total[56];
+  volatile int grp_done[56];
   volatile int dg_taken[TF_MAX_TASKS];
   uint64_t dg_s[TF_MAX_TASKS], dg_e[TF_MAX_TASKS];     // each task's start / end ticks (written by the worker that ran it)
   volatile int dag_abort;
@@ -177,6 +177,26 @@ struct tf_flow {
   // Optional pre-rotation strip staging buffer (L2-hot, lazy-allocated when out_rot != 0)
   uint8_t* rot_strip;
   size_t rot_strip_bytes;
+  // 4 MB VTCM support (Snapdragon 8s Gen 3 / SM8635, or capped via TFE_CFG_VTCM_BYTES)
+  uint32_t vtcm_cap;               // optional VTCM cap from TFE_CFG_VTCM_BYTES (0 = auto)
+  int vtcm_4m;                     // 0: 8 MB layout, 1: 4M-Resident, 2: 4M-Staged (L1..6 vs L0 phase-split)
+  int vtcm_co0_ovl;                // 1 (4M-Resident): L0 coarse fields overlay v_ap[1..6] + co1
+  uint8_t vtcm_valid;              // bitmask of valid persistent VTCM regions (VTCM_V_*)
+  int l0v_n1;                      // 2-slot VTCM L0 rotation index (0 or 1, mirrors hi_n1)
+  uint32_t v_bvt, bvt_stride;      // per-worker beta4 VTCM scratch (~2.3 KB/worker)
+  uint8_t* work_ddr[TF_POOL_MAX];  // per-worker alpha/beta ring scratch in DDR (4 MB mode)
+  uint8_t* l0_ddr[3];              // authoritative 3-slot L0 padded images in DDR (4 MB mode)
+  uint8_t* hi_ddr[2][NL];          // authoritative 2-slot L1..6 padded pyramids in DDR (4 MB mode)
+  uint8_t* cur_pad_ddr[NL];        // current call's DDR pad targets for alpha_band
+  const uint8_t* load_src[4];      // per-call DDR->VTCM reload: [0] L0 prev, [1] L0 cur, [2] L1 prev, [3] L1 cur
+  uint8_t* load_dst[4];
+  size_t load_bytes[4];
+  int load_hi_prev, load_hi_cur;   // hi DDR slot indices (0/1, or -1) to reload for L2..6
+  uint8_t* bac_ddr_scr;            // lazy-allocated DDR scratch for split-mode BacterIA V2.1
+  size_t bac_ddr_bytes;
+  uint8_t* bac_w4_ddr;             // lazy-allocated 128B-aligned DDR w4 mask (survives VTCM reuse across x3/x4)
+  size_t bac_w4_ddr_bytes;
+  int bac_w4_in_ddr;
 };
 
 namespace {
@@ -612,12 +632,32 @@ int parse_blob(tf_flow* f, const uint8_t* blob, int n) {
 // page 1 = every level's mask pair image and delta5 coarse fields (the chains' prep), OVERLAID by the per-worker alpha /
 // beta scratch (used before the chains in the same call), then levels 1..6's two pyramids, then the gather targets.
 enum { TAG_ALPHA = 32, TAG_BETA = 33 };   // frame_params records (tf_flow_pack.py --frame)
-enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_BAC_POOL, FT_BAC_CNN };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
+enum { FT_ALPHA = 32, FT_BETA, FT_POOL1, FT_POOLREST, FT_COARSE, FT_BAC_POOL, FT_BAC_CNN, FT_LOAD_PAD };   // FT_COARSE: which 0 gamma motion / 1 out1, padded rows
+enum { VTCM_V_L0 = 1, VTCM_V_HI = 2, VTCM_V_AP0 = 4, VTCM_V_APHI = 8 };
 
 inline void vcopy(uint8_t* d, const uint8_t* s, int n) {   // any alignment
   int i = 0;
   for (; i + 128 <= n; i += 128) *(HVX_UVector*)(d + i) = *(const HVX_UVector*)(s + i);
   if (i < n) memcpy(d + i, s + i, (size_t)(n - i));
+}
+
+inline void vcopy_128_l2(uint8_t* __restrict d, const uint8_t* __restrict s, size_t n) {   // 128B-aligned DDR -> VTCM copy
+  size_t i = 0;
+  for (; i + 4096 <= n; i += 4096) {
+    if (i + 8192 <= n) tf_l2fetch(s + i + 4096, 4096, 4096, 1);
+    for (size_t k = 0; k < 4096; k += 512) {
+      const HVX_Vector x0 = *(const HVX_Vector*)(s + i + k + 0);
+      const HVX_Vector x1 = *(const HVX_Vector*)(s + i + k + 128);
+      const HVX_Vector x2 = *(const HVX_Vector*)(s + i + k + 256);
+      const HVX_Vector x3 = *(const HVX_Vector*)(s + i + k + 384);
+      *(HVX_Vector*)(d + i + k + 0) = x0;
+      *(HVX_Vector*)(d + i + k + 128) = x1;
+      *(HVX_Vector*)(d + i + k + 256) = x2;
+      *(HVX_Vector*)(d + i + k + 384) = x3;
+    }
+  }
+  for (; i + 128 <= n; i += 128) *(HVX_Vector*)(d + i) = *(const HVX_Vector*)(s + i);
+  if (i < n) memcpy(d + i, s + i, n - i);
 }
 
 int frame_open(tf_flow* f) {
@@ -675,83 +715,203 @@ int frame_open(tf_flow* f) {
   if (seen != ((1u << NL) - 1 | 1u << 8)) return TF_ERR_ARGS;
   for (int k = 0; k < NB; k++)   // the mask sizes the chains expect = the pools' floor sizes
     if (f->lv[k].wm != (f->lv[0].w >> k) || f->lv[k].hm != (f->lv[0].h >> k)) return TF_ERR_ARGS;
-  // the VTCM layout
-  const uint32_t MB = 1u << 20, PAGE = 4 * MB, TOTAL = 8 * MB;
+  // Choose the layout from the actual lease. The 8 MB layout uses two logical 4 MB halves.
+  const uint32_t MB = 1u << 20, PAGE = 4 * MB;
+  const int acquire_rc = tf_frame_vtcm_acquire(&f->fv, f->vtcm_cap);
+  if (acquire_rc) return acquire_rc;
+  const uint32_t TOTAL = f->fv.size;
+  f->vt = (uint8_t*)f->fv.ptr;
+  f->vtcm_4m = 0;
+  f->vtcm_co0_ovl = 0;
+  f->vtcm_valid = 0;
+  f->l0v_n1 = 0;
+
+  size_t ws = beta_scratch_bytes(f->lv[0].w);
+  for (int L = 0; L < NL; L++) { const size_t a = alpha_scratch_bytes(f->al[L].w1, f->al[L].w2); if (a > ws) ws = a; }
+
   uint32_t o = 0;
   auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127) & ~(size_t)127); return r; };
-  for (int k = 0; k < 3; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
-  if (o > PAGE) return TF_ERR_NOMEM;
-  // every region a level-0 chain reads (its pyramids, mask pair image, coarse fields, gather targets) in ONE
-  // page when they fit (measured: the level-0 chains are ~3 % slower with the mask / coarse regions in the other page);
-  // the alpha / beta work areas no longer overlay anything (alpha and beta may run beside the chains)
-  auto level_regions = [&](int L) {
-    Level& lv = f->lv[L];
-    lv.v_prev = lv.v_cur = 0;   // unused: the pyramids
-    lv.v_ap = take(fc::chain_mask_bytes(*lv.plan[CH_G]));
-    const bool coarse = L < ND - 1;
-    lv.v_gm = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
-    lv.v_do1 = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
-    lv.v_end = o;
-  };
-  const uint32_t o_l0 = o;
-  level_regions(0);
-  const bool l0_in_page0 = o <= PAGE && !(f->debug_bits & 4096);   // debug 4096: the old placement (page 1)
-  o = PAGE;
-  (void)o_l0;
-  // Pack persistent Page 1 state first: levels 1..6 pyramids (hi_slot) and mask pair images (v_ap, retained across
-  // TFR_GEN_ONLY calls). Everything after gen_vtcm_off is transient per-call scratch and forms a single contiguous
-  // VTCM arena (~3.0-3.4 MB) reused by Tier 2 mipmaps and generate without touching any persistent state.
-  for (int s = 0; s < 2; s++)
-    for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
-  if (!l0_in_page0) {
-    f->lv[0].v_prev = f->lv[0].v_cur = 0;
+
+  if (TOTAL >= 8 * MB) {
+    // 8 MB VTCM layout (two 4 MB halves, unchanged)
+    for (int k = 0; k < 3; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
+    if (o > PAGE) return TF_ERR_NOMEM;
+    // every region a level-0 chain reads (its pyramids, mask pair image, coarse fields, gather targets) in ONE
+    // page when they fit (measured: the level-0 chains are ~3 % slower with the mask / coarse regions in the other page);
+    // the alpha / beta work areas no longer overlay anything (alpha and beta may run beside the chains)
+    auto level_regions = [&](int L) {
+      Level& lv = f->lv[L];
+      lv.v_prev = lv.v_cur = 0;   // unused: the pyramids
+      lv.v_ap = take(fc::chain_mask_bytes(*lv.plan[CH_G]));
+      const bool coarse = L < ND - 1;
+      lv.v_gm = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
+      lv.v_do1 = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
+      lv.v_end = o;
+    };
+    const uint32_t o_l0 = o;
+    level_regions(0);
+    const bool l0_in_page0 = o <= PAGE && !(f->debug_bits & 4096);   // debug 4096: the old placement (page 1)
+    o = PAGE;
+    (void)o_l0;
+    // Pack persistent Page 1 state first: levels 1..6 pyramids (hi_slot) and mask pair images (v_ap, retained across
+    // TFR_GEN_ONLY calls). Everything after gen_vtcm_off is transient per-call scratch and forms a single contiguous
+    // VTCM arena (~3.0-3.4 MB) reused by Tier 2 mipmaps and generate without touching any persistent state.
+    for (int s = 0; s < 2; s++)
+      for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
+    if (!l0_in_page0) {
+      f->lv[0].v_prev = f->lv[0].v_cur = 0;
+      f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
+    }
+    for (int L = 1; L < NL; L++) {
+      f->lv[L].v_prev = f->lv[L].v_cur = 0;
+      f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
+      f->lv[L].v_gm = f->lv[L].v_do1 = 0;
+      f->lv[L].v_end = o;
+    }
+    f->gen_vtcm_off = o;
+    f->gen_vtcm_bytes = o < TOTAL ? (TOTAL - o) : 0;
+    // Transient per-call flow regions (coarse fields, gather targets, per-worker alpha/beta scratch)
+    if (!l0_in_page0) {
+      f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+      f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+      f->lv[0].v_end = o;
+    }
+    for (int L = 1; L < ND - 1; L++) {
+      f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+      f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+      f->lv[L].v_end = o;
+    }
+    f->work_bytes = (uint32_t)(tf_round128(ws) + tf_round128(beta_vtcm_bytes()) + 128);
+    // the same per-worker area also holds a chain band's scratch (rings) while that worker runs a chain (a worker
+    // runs one task at a time; alpha / beta keep nothing in it between tasks); grown if a chain needs more
+    size_t cs = 0;
+    for (int L = 0; L < NL; L++)
+      for (int k = 0; k < 3; k++)
+        if (f->lv[L].plan[k]) { const size_t b = tf_round128(fc::chain_scratch_bytes(f->lv[L].w, f->lv[L].plan[k]->hd.iw)); if (b > cs) cs = b; }
+    // the chains' gather targets and tables (measured in one binary: at the start of page 0, after the slots or in page 1, G0's
+    // time does not change; here page 0 keeps the room for level 0's other regions)
+    f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
+    f->v_work = o;
+    const uint32_t wb_vt = (uint32_t)(cs > f->work_bytes ? tf_round128(cs) + 128 : f->work_bytes);
+    // debug 131072: the G / Da rings in VTCM. Off by default: in one binary G0 took 18.78 ms of worker time with VTCM
+    // rings against 18.44 with the DDR (L2-cached) ones, and Db0 was slower too
+    f->vt_scratch = (f->debug_bits & 131072) && o + (uint32_t)f->threads * wb_vt <= TOTAL;
+    if (f->vt_scratch) f->work_bytes = wb_vt;
+    o += (uint32_t)f->threads * f->work_bytes;
+    if (o > TOTAL) return TF_ERR_NOMEM;
+    f->flow_vtcm_end = (o + 127u) & ~127u;
+  } else {
+    // 4 MB VTCM layout (Snapdragon 8s Gen 3 / SM8635):
+    //   - Alpha/beta 16-row rings live in L2-cached DDR (work_ddr); only beta4's 2.3 KB/worker gather/LUT scratch uses VTCM.
+    //   - Authoritative padded history (3 L0 slots + 2 hi pyramids) lives in DDR (l0_ddr / hi_ddr); beta0 reads n-2 from DDR.
+    //   - Cascade: (1) 4M-Resident disjoint (<= 1600x900), (2) 4M-Resident with co0 overlaid on ap[1..6]+co1 (1920x1080),
+    //     (3) 4M-Staged phase-split L1..6 vs L0 (1920x1200, 2400x1080, 2560x1080, 2048x1152).
+    f->bvt_stride = (uint32_t)tf_round128(beta_vtcm_bytes());
+    f->work_bytes = 0;
+    f->v_work = 0;
+    f->vt_scratch = 0;
+    for (int t = 0; t < f->threads; t++) {
+      f->work_ddr[t] = (uint8_t*)tf_alloc(tf_round128(ws));
+      if (!f->work_ddr[t]) return TF_ERR_NOMEM;
+    }
+    for (int k = 0; k < 3; k++) {
+      f->l0_ddr[k] = (uint8_t*)tf_alloc(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
+      if (!f->l0_ddr[k]) return TF_ERR_NOMEM;
+    }
+    for (int s = 0; s < 2; s++)
+      for (int L = 1; L < NL; L++) {
+        f->hi_ddr[s][L] = (uint8_t*)tf_alloc(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
+        if (!f->hi_ddr[s][L]) return TF_ERR_NOMEM;
+      }
+    for (int L = 0; L < NL; L++) f->lv[L].v_prev = f->lv[L].v_cur = 0;
+    f->l0_slot[2] = 0;
+
+    // Trial 1: 4M-Resident Disjoint
+    o = 0;
+    for (int k = 0; k < 2; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
+    for (int s = 0; s < 2; s++)
+      for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
     f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
-  }
-  for (int L = 1; L < NL; L++) {
-    f->lv[L].v_prev = f->lv[L].v_cur = 0;
-    f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
-    f->lv[L].v_gm = f->lv[L].v_do1 = 0;
-    f->lv[L].v_end = o;
-  }
-  f->gen_vtcm_off = o;
-  f->gen_vtcm_bytes = o < TOTAL ? (TOTAL - o) : 0;
-  // Transient per-call flow regions (coarse fields, gather targets, per-worker alpha/beta scratch)
-  if (!l0_in_page0) {
+    const uint32_t o_after_ap0 = o;
+    for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
+    const uint32_t o_persist_disj = o;
     f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
     f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
     f->lv[0].v_end = o;
+    for (int L = 1; L < ND - 1; L++) {
+      f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+      f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+      f->lv[L].v_end = o;
+    }
+    for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o_persist_disj; }
+    f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
+    f->v_bvt = take((size_t)f->threads * f->bvt_stride);
+    if (o <= TOTAL) {
+      f->vtcm_4m = 1;
+      f->vtcm_co0_ovl = 0;
+      f->gen_vtcm_off = o_persist_disj;
+      f->gen_vtcm_bytes = TOTAL - o_persist_disj;
+      f->flow_vtcm_end = (o + 127u) & ~127u;
+    } else {
+      // Trial 2: 4M-Resident Overlaid (co0 overlays v_ap[1..6] + co1; starts after L1 G + Db finish)
+      o = o_after_ap0;
+      f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
+      f->v_bvt = take((size_t)f->threads * f->bvt_stride);
+      const uint32_t o_ovl = o;
+      for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
+      for (int L = 1; L < ND - 1; L++) {
+        f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+        f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+        f->lv[L].v_end = o;
+      }
+      for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o; }
+      const uint32_t o_a = o;
+      o = o_ovl;
+      f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+      f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+      f->lv[0].v_end = o;
+      const uint32_t o_b = o;
+      const uint32_t o_peak = o_a > o_b ? o_a : o_b;
+      if (o_peak <= TOTAL) {
+        f->vtcm_4m = 1;
+        f->vtcm_co0_ovl = 1;
+        f->gen_vtcm_off = o_after_ap0;
+        f->gen_vtcm_bytes = o_after_ap0 < TOTAL ? (TOTAL - o_after_ap0) : 0;
+        f->flow_vtcm_end = (o_peak + 127u) & ~127u;
+      } else {
+        // Trial 3: 4M-Staged (Phase 1 = L1..6, Phase 2 = L0; both share [o_phase .. TOTAL))
+        o = 0;
+        f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
+        f->v_bvt = take((size_t)f->threads * f->bvt_stride);
+        const uint32_t o_phase = o;
+        for (int s = 0; s < 2; s++)
+          for (int L = 1; L < NL; L++) f->hi_slot[s][L] = take(pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
+        for (int L = 1; L < NL; L++) f->lv[L].v_ap = take(fc::chain_mask_bytes(*f->lv[L].plan[CH_G]));
+        for (int L = 1; L < ND - 1; L++) {
+          f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+          f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
+          f->lv[L].v_end = o;
+        }
+        for (int L = ND - 1; L < NL; L++) { f->lv[L].v_gm = f->lv[L].v_do1 = 0; f->lv[L].v_end = o; }
+        const uint32_t o_p1 = o;
+        o = o_phase;
+        for (int k = 0; k < 2; k++) f->l0_slot[k] = take(pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
+        f->lv[0].v_ap = take(fc::chain_mask_bytes(*f->lv[0].plan[CH_G]));
+        f->lv[0].v_gm = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+        f->lv[0].v_do1 = take(delta5_coarse_bytes(f->lv[1].w, f->lv[1].h));
+        f->lv[0].v_end = o;
+        const uint32_t o_p2 = o;
+        const uint32_t o_stg = o_p1 > o_p2 ? o_p1 : o_p2;
+        if (o_stg > TOTAL) return TF_ERR_NOMEM;
+        f->vtcm_4m = 2;
+        f->vtcm_co0_ovl = 1;
+        f->gen_vtcm_off = 0;
+        f->gen_vtcm_bytes = TOTAL;
+        f->flow_vtcm_end = (o_stg + 127u) & ~127u;
+      }
+    }
   }
-  for (int L = 1; L < ND - 1; L++) {
-    f->lv[L].v_gm = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-    f->lv[L].v_do1 = take(delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h));
-    f->lv[L].v_end = o;
-  }
-  size_t ws = beta_scratch_bytes(f->lv[0].w);
-  for (int L = 0; L < NL; L++) { const size_t a = alpha_scratch_bytes(f->al[L].w1, f->al[L].w2); if (a > ws) ws = a; }
-  f->work_bytes = (uint32_t)(tf_round128(ws) + tf_round128(beta_vtcm_bytes()) + 128);
-  // the same per-worker area also holds a chain band's scratch (rings) while that worker runs a chain (a worker
-  // runs one task at a time; alpha / beta keep nothing in it between tasks); grown if a chain needs more
-  size_t cs = 0;
-  for (int L = 0; L < NL; L++)
-    for (int k = 0; k < 3; k++)
-      if (f->lv[L].plan[k]) { const size_t b = tf_round128(fc::chain_scratch_bytes(f->lv[L].w, f->lv[L].plan[k]->hd.iw)); if (b > cs) cs = b; }
-  // the chains' gather targets and tables (measured in one binary: at the start of page 0, after the slots or in page 1, G0's
-  // time does not change; here page 0 keeps the room for level 0's other regions)
-  f->v_gather = take((size_t)f->threads * GDST_PER_WORKER * 128);
-  f->v_work = o;
-  const uint32_t wb_vt = (uint32_t)(cs > f->work_bytes ? tf_round128(cs) + 128 : f->work_bytes);
-  // debug 131072: the G / Da rings in VTCM. Off by default: in one binary G0 took 18.78 ms of worker time with VTCM
-  // rings against 18.44 with the DDR (L2-cached) ones, and Db0 was slower too
-  f->vt_scratch = (f->debug_bits & 131072) && o + (uint32_t)f->threads * wb_vt <= TOTAL;
-  if (f->vt_scratch) f->work_bytes = wb_vt;
-  o += (uint32_t)f->threads * f->work_bytes;
-  if (o > TOTAL) return TF_ERR_NOMEM;
-  f->flow_vtcm_end = (o + 127u) & ~127u;
   f->vtcm_need = TOTAL;
-  memset(&f->fv, 0, sizeof(f->fv));
-  f->fv.no_clear = 1;
-  if (tf_vtcm_acquire(&f->fv, TOTAL, 20000)) return TF_ERR_VTCM;
-  f->vt = (uint8_t*)f->fv.ptr;
   // DDR: beta0 rows, beta1 and the block sums, the dense masks
   const int w = f->lv[0].w, h = f->lv[0].h;
   f->mask_stride = (w + 255) & ~255;
@@ -809,7 +969,7 @@ void ts_apply(tf_flow* f, int idx) {
 void frame_task(void* arg, int ti, int worker) {
   tf_flow* f = (tf_flow*)arg;
   const Task& t = f->tasks[ti];
-  uint8_t* work = f->vt + f->v_work + (size_t)worker * f->work_bytes;
+  uint8_t* work = f->vtcm_4m ? f->work_ddr[worker] : (f->vt + f->v_work + (size_t)worker * f->work_bytes);
   const int w = f->lv[0].w, h = f->lv[0].h;
   switch (t.kind) {
     case FT_ALPHA: {
@@ -817,7 +977,7 @@ void frame_task(void* arg, int ti, int worker) {
       AlphaBand B;
       alpha_band_init(B, work, a.w1, a.w2, alpha_scratch_bytes(a.w1, a.w2));
       AlphaIO io;
-      io.mip = f->mip[t.level]; io.mip_stride = a.w0; io.pad = f->cur_pad[t.level];
+      io.mip = f->mip[t.level]; io.mip_stride = a.w0; io.pad = f->cur_pad[t.level]; io.pad_ddr = f->cur_pad_ddr[t.level];
       io.half[0] = f->half[t.level][0]; io.half[1] = f->half[t.level][1]; io.half_stride = a.w2 * 4;
       alpha_band(a, io, B, t.a, t.b);
       break;
@@ -827,8 +987,10 @@ void frame_task(void* arg, int ti, int worker) {
       const size_t sb = beta_scratch_bytes(w);
       beta_band_init(B, work, w, sb);
       BetaIO io;
-      io.cur = f->cur_pad[0]; io.n1 = f->n1_pad0; io.n2 = f->n2_pad0; io.mask = f->mask; io.mask_stride = f->mask_stride;
-      beta_band(*f->bp, io, B, t.a, t.b, work + tf_round128(sb));
+      io.cur = f->cur_pad[0] ? f->cur_pad[0] : f->cur_pad_ddr[0];
+      io.n1 = f->n1_pad0; io.n2 = f->n2_pad0; io.mask = f->mask; io.mask_stride = f->mask_stride;
+      uint8_t* bvt = f->vtcm_4m ? (f->vt + f->v_bvt + (size_t)worker * f->bvt_stride) : (work + tf_round128(sb));
+      beta_band(*f->bp, io, B, t.a, t.b, bvt);
       break;
     }
     case FT_POOL1: {   // beta1 rows [a, b) and the dense copy of beta0's rows [2a, 2b) (the last task: the odd last row)
@@ -860,6 +1022,22 @@ void frame_task(void* arg, int ti, int worker) {
       tf_bac::bac_v2_cnn_band(*f->bac_ctx, t.a, t.b, worker);
       break;
     }
+    case FT_LOAD_PAD: {
+      if (t.which < 4) {
+        const size_t off = (size_t)t.a * 128u;
+        const size_t len = (size_t)(t.b - t.a) * 128u;
+        vcopy_128_l2(f->load_dst[t.which] + off, f->load_src[t.which] + off, len);
+      } else {
+        const int slots[2] = {f->load_hi_prev, f->load_hi_cur};
+        for (int k = 0; k < 2; k++) {
+          const int s = slots[k];
+          if (s < 0) continue;
+          for (int L = 2; L < NL; L++)
+            vcopy_128_l2(f->vt + f->hi_slot[s][L], f->hi_ddr[s][L], pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
+        }
+      }
+      break;
+    }
     default: flow_task(arg, ti, worker); break;   // the chains' own tasks
   }
 }
@@ -876,9 +1054,10 @@ enum {
   GR_CH = 17,      // + 3 L + chain kind (CH_G, CH_DA2, CH_DB)
   GR_CO = 38,      // + 2 L + 0 (coarse gamma motion) / 1 (coarse out1): delta5's coarse fields of level L (0, 1)
   GR_BAC_POOL = 42, GR_BAC_CNN = 43,
-  GR_N = 44
+  GR_LOAD_HI = 44, GR_LOAD_L0 = 45,
+  GR_N = 46
 };
-static_assert(GR_N <= 48, "grp arrays");
+static_assert(GR_N <= 56, "grp arrays");
 
 void dag_loop(void* arg, int, int worker) {
   tf_flow* f = (tf_flow*)arg;
@@ -1012,12 +1191,32 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
   auto mask_dep = [&](int L) { return f->lv[L].k <= 1 ? GR_P1 : GR_PR; };   // beta0 / beta1: pool1; beta2..5: the rest
   // gen_only: what no timestamp moves is held from the call that generated for this pair: the levels' masks (pair image in
   // VTCM, f0 rows; made from beta's masks alone) and Db2 (unwarped, no coarser input: its out2 planes, level 2's outdb)
-  auto mask = [&](int L) { if (!gen_only) dag_add(f, T_MASK, L, 0, 0, 0, GR_M + L, mask_dep(L)); };
+  auto mask = [&](int L) {
+    if (!gen_only) {
+      if (L == 0 && f->vtcm_4m == 2) dag_add(f, T_MASK, L, 0, 0, 0, GR_M + L, mask_dep(L), ch(1, CH_G), ch(1, CH_DB));
+      else dag_add(f, T_MASK, L, 0, 0, 0, GR_M + L, mask_dep(L));
+    } else if (f->vtcm_4m) {
+      const bool need = L == 0 ? (f->vtcm_4m == 2 || !(f->vtcm_valid & VTCM_V_AP0))
+                               : (f->vtcm_4m == 2 || !(f->vtcm_valid & VTCM_V_APHI));
+      if (need) {
+        if (L == 0 && f->vtcm_4m == 2) dag_add(f, T_MASK, L, 0, 0, 0, GR_M + L, ch(1, CH_G), ch(1, CH_DB));
+        else dag_add(f, T_MASK, L, 0, 0, 0, GR_M + L);
+      }
+    }
+  };
   auto alpha = [&](int L, int nb) {
     if (gen_only) return;   // the pair's pyramids are held: no alpha
     for (int i = 0; i < nb; i++) dag_add(f, FT_ALPHA, L, f->lv[L].h * i / nb, f->lv[L].h * (i + 1) / nb, 0, GR_A + L);
   };
-  auto chains = [&](int L, int kind, int d0, int d1, int d2 = -1, int d3 = -1, int d4 = -1) {
+  auto load_pad_chunks = [&](int slot_idx, int grp, int nb, int d0 = -1, int d1 = -1, int d2 = -1) {
+    if (!f->load_src[slot_idx] || !f->load_bytes[slot_idx]) return;
+    const int nvec = (int)((f->load_bytes[slot_idx] + 127u) >> 7);
+    if (nb > nvec) nb = nvec;
+    if (nb < 1) nb = 1;
+    for (int i = 0; i < nb; i++)
+      dag_add(f, FT_LOAD_PAD, 0, nvec * i / nb, nvec * (i + 1) / nb, (uint8_t)slot_idx, grp, d0, d1, d2);
+  };
+  auto chains = [&](int L, int kind, int d0, int d1, int d2 = -1, int d3 = -1, int d4 = -1, int d5 = -1) {
     const int h = f->lv[L].h;
     int nb = h >= 64 ? T : h >= 32 ? 2 : 1;
     if (gen_only && L >= 2 && kind == CH_G) nb = h >= 32 ? T : h >= 16 ? 2 : 1;   // nothing runs beside the coarse G chains then
@@ -1038,12 +1237,17 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
       int a = bal ? f->bal_e[L][kind][i] : old ? band_edge(i, nb, h) : h * i / nb;
       int b = bal ? f->bal_e[L][kind][i + 1] : old ? band_edge(i + 1, nb, h) : h * (i + 1) / nb;
       if (odd && h >= 16 * nb) { a = jit(i); b = jit(i + 1); }
-      dag_add(f, T_CHAIN, L, a, b, (uint8_t)kind, ch(L, kind), d0, d1, d2, d3, d4);
+      dag_add(f, T_CHAIN, L, a, b, (uint8_t)kind, ch(L, kind), d0, d1, d2, d3, d4, d5);
       f->tasks[f->ntasks - 1].band = (uint8_t)i;
     }
   };
   alpha(0, T);
   if (gen) {
+    if (f->vtcm_4m) {
+      if (f->load_hi_prev >= 0 || f->load_hi_cur >= 0) dag_add(f, FT_LOAD_PAD, 0, 0, 0, 4, GR_LOAD_HI);
+      load_pad_chunks(2, GR_LOAD_HI, T);
+      load_pad_chunks(3, GR_LOAD_HI, T);
+    }
     if (!gen_only) {   // (gen_only: beta's masks of this pair are held in bdense from the call that generated)
       for (int i = 0; i < T; i++) dag_add(f, FT_BETA, 0, h0 * i / T, h0 * (i + 1) / T, 0, GR_BETA, GR_A + 0);
       const int h1 = h0 / 2;
@@ -1051,31 +1255,41 @@ int frame_graph(tf_flow* f, tf_engine* e, bool gen, int64_t* st, bool gen_only =
       dag_add(f, FT_POOLREST, 0, 0, 0, 0, GR_PR, GR_P1);
     }
     // delta5's coarse fields of level L straight from level L + 1's planes (FT_COARSE, padded rows in bands)
-    auto coarse = [&](int L, int which, int nb, int dep) {
+    auto coarse = [&](int L, int which, int nb, int dep, int dep2 = -1) {
       const int rows = f->lv[L + 1].h + 2;
-      for (int i = 0; i < nb; i++) dag_add(f, FT_COARSE, L, rows * i / nb, rows * (i + 1) / nb, (uint8_t)which, co(L, which), dep);
+      for (int i = 0; i < nb; i++) dag_add(f, FT_COARSE, L, rows * i / nb, rows * (i + 1) / nb, (uint8_t)which, co(L, which), dep, dep2);
     };
+    const int d_hi = f->vtcm_4m ? GR_LOAD_HI : -1;
+    const int d_l0 = f->vtcm_4m ? GR_LOAD_L0 : -1;
     for (int L = NL - 1; L >= 3; L--) {
       alpha(L, 1);
       mask(L);
-      chains(L, CH_G, GR_M + L, GR_A + L, L + 1 < NL ? ch(L + 1, CH_G) : -1);
+      chains(L, CH_G, GR_M + L, GR_A + L, L + 1 < NL ? ch(L + 1, CH_G) : -1, d_hi);
     }
     alpha(2, 2);
     mask(2);
-    chains(2, CH_G, GR_M + 2, GR_A + 2, ch(3, CH_G));
+    chains(2, CH_G, GR_M + 2, GR_A + 2, ch(3, CH_G), d_hi);
     alpha(1, T);                           // (level 1's pyramid: ready from the start, as long as all of Da2)
     mask(1);
     coarse(1, 0, 1, ch(2, CH_G));
-    chains(2, CH_DA2, GR_M + 2, GR_A + 2);
-    if (!gen_only) chains(2, CH_DB, GR_M + 2, GR_A + 2);
+    chains(2, CH_DA2, GR_M + 2, GR_A + 2, d_hi);
+    if (!gen_only) chains(2, CH_DB, GR_M + 2, GR_A + 2, d_hi);
     coarse(1, 1, 1, ch(2, CH_DA2));        // level 2's out1 is Da2's
-    chains(1, CH_G, GR_M + 1, GR_A + 1, ch(2, CH_G));
-    chains(1, CH_DB, GR_M + 1, GR_A + 1, co(1, 0), co(1, 1), ch(2, CH_DB));   // (the coarse fields imply G2 and Da2)
-    coarse(0, 0, T, ch(1, CH_G));
-    coarse(0, 1, T, ch(1, CH_G));          // level 1's out1 is GDa1's second head
+    chains(1, CH_G, GR_M + 1, GR_A + 1, ch(2, CH_G), d_hi);
+    chains(1, CH_DB, GR_M + 1, GR_A + 1, co(1, 0), co(1, 1), ch(2, CH_DB), d_hi);   // (the coarse fields imply G2 and Da2)
+    if (f->vtcm_4m == 1) {
+      load_pad_chunks(0, GR_LOAD_L0, T);
+      load_pad_chunks(1, GR_LOAD_L0, T);
+    } else if (f->vtcm_4m == 2) {
+      load_pad_chunks(0, GR_LOAD_L0, T, ch(1, CH_G), ch(1, CH_DB));
+      load_pad_chunks(1, GR_LOAD_L0, T, GR_A + 0, ch(1, CH_G), ch(1, CH_DB));
+    }
+    const int co0_dep2 = f->vtcm_co0_ovl ? ch(1, CH_DB) : -1;
+    coarse(0, 0, T, ch(1, CH_G), co0_dep2);
+    coarse(0, 1, T, ch(1, CH_G), co0_dep2);          // level 1's out1 is GDa1's second head
     mask(0);
-    chains(0, CH_G, GR_M + 0, GR_A + 0, ch(1, CH_G));
-    chains(0, CH_DB, GR_M + 0, GR_A + 0, co(0, 0), co(0, 1), ch(1, CH_DB));
+    chains(0, CH_G, GR_M + 0, GR_A + 0, ch(1, CH_G), d_l0);
+    chains(0, CH_DB, GR_M + 0, GR_A + 0, co(0, 0), co(0, 1), ch(1, CH_DB), d_l0);
   } else {
     for (int L = NL - 1; L >= 1; L--) alpha(L, L == 1 ? 2 : 1);
   }
@@ -1135,6 +1349,7 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   f->out_f16 = cfg[TFE_CFG_OUT_F16];
   f->stop_after = cfg[TFE_CFG_C] > 0 && cfg[TFE_CFG_C] < 100 ? cfg[TFE_CFG_C] : 0;
   f->debug_bits = cfg[TFE_CFG_BAND_ROWS];
+  f->vtcm_cap = cfg[TFE_CFG_VTCM_BYTES] > 0 ? (uint32_t)cfg[TFE_CFG_VTCM_BYTES] : 0u;
   f->blob = (uint8_t*)tf_alloc((size_t)nblob);   // the chain plans point into it: keep a copy (128-aligned)
   if (!f->blob) { tf_flow_close(f); return TF_ERR_NOMEM; }
   memcpy(f->blob, blob, (size_t)nblob);
@@ -1209,8 +1424,30 @@ extern "C" int tf_flow_open(tf_flow** out, const int* cfg, const uint8_t* blob, 
   }
   vneed += (uint32_t)f->threads * GDST_PER_WORKER * 128;   // the gather targets of every worker, at the end
   const uint32_t mb = 1u << 20;
+  const bool frame = cfg[TFE_CFG_PIPELINE] == TFE_PIPE_FRAME;
+  const uint32_t budget = frame ? 0 : tf_vtcm_budget(f->vtcm_cap);
+  if (!frame && !budget) { tf_flow_close(f); return TF_ERR_VTCM; }
+  if (!frame && vneed > budget) {
+    // If the legacy flow exceeds its budget, reuse the same space for each level (disables overlap0).
+    vneed = 0;
+    for (int L = 0; L < NL; L++) {
+      Level& lv = f->lv[L];
+      uint32_t o = 0;
+      auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127) & ~(size_t)127); return r; };
+      lv.v_prev = take(pass0_pad_bytes(lv.w, lv.h));
+      lv.v_cur = take(pass0_pad_bytes(lv.w, lv.h));
+      lv.v_ap = take(fc::chain_mask_bytes(*lv.plan[CH_G]));
+      const bool coarse = L < ND - 1;
+      lv.v_gm = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
+      lv.v_do1 = take(coarse ? delta5_coarse_bytes(f->lv[L + 1].w, f->lv[L + 1].h) : 0);
+      lv.v_end = o;
+      if (o > vneed) vneed = o;
+    }
+    vneed += (uint32_t)f->threads * GDST_PER_WORKER * 128;
+    if (vneed > budget) { tf_flow_close(f); return TF_ERR_NOMEM; }
+  }
   f->vtcm_need = vneed <= 4 * mb ? 4 * mb : 8 * mb;
-  if (cfg[TFE_CFG_PIPELINE] == TFE_PIPE_FRAME) {   // its own VTCM layout, held from here to close
+  if (frame) {   // its own VTCM layout, held from here to close
     const int rf = frame_open(f);
     if (rf) { tf_flow_close(f); return rf; }
     vneed = f->vtcm_need;
@@ -1265,7 +1502,7 @@ extern "C" int tf_flow_run(tf_flow* f, tf_engine* e, const uint8_t* in, int in_l
   bool stopped = false;
   // level 0's pad copies and mask need nothing from level 1, and level 0's VTCM region is disjoint from the others':
   // when level 1 and level 0 run in the same call they go into level 1's chain dispatch (idle workers at its tail)
-  const bool overlap0 = Llo == 0 && Lhi >= 1 && !f->stop_after && !(f->debug_bits & 32);
+  const bool overlap0 = Llo == 0 && Lhi >= 1 && !f->stop_after && !(f->debug_bits & 32) && f->lv[1].v_prev >= f->lv[0].v_end;
   auto add_pads_mask = [&](int L) {
     const Level& lv = f->lv[L];
     add_task(f, T_MASK, L, 0, 0);
@@ -1349,6 +1586,10 @@ extern "C" void tf_flow_close(tf_flow* f) {
     free(f->gen_ctx); free(f->bac_ctx); free(f->bac_h[0]); free(f->bac_h[1]);
     free(f->bac_prev_avg[0]); free(f->bac_prev_avg[1]);
     free(f->rot_strip);
+    for (int t = 0; t < TF_POOL_MAX; t++) free(f->work_ddr[t]);
+    for (int k = 0; k < 3; k++) free(f->l0_ddr[k]);
+    for (int s = 0; s < 2; s++) for (int L = 1; L < NL; L++) free(f->hi_ddr[s][L]);
+    free(f->bac_ddr_scr); free(f->bac_w4_ddr);
   }
   free(f->ts);   // (the plans' motion pointers may point into it: the plans are freed above and never used again)
   free(f->taps_scr);
@@ -1450,6 +1691,58 @@ int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
   return 0;
 }
 
+int bac_init_auto(tf_flow* f, int img_w, int img_h, const uint8_t* h_in, uint8_t* h_out,
+                  uint8_t* vtcm_ptr, size_t vtcm_bytes, bool force_split) {
+  if (!force_split &&
+      tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                              h_in, h_out, vtcm_ptr, vtcm_bytes)) {
+    f->bac_w4_in_ddr = 0;
+    return 0;
+  }
+  const size_t ddr_need = tf_bac::bac_v2_ddr_scratch_bytes(img_w, img_h, f->threads);
+  if (f->bac_ddr_bytes < ddr_need) {
+    free(f->bac_ddr_scr);
+    f->bac_ddr_scr = (uint8_t*)tf_alloc(ddr_need);
+    f->bac_ddr_bytes = f->bac_ddr_scr ? ddr_need : 0u;
+    if (!f->bac_ddr_scr) return TF_ERR_NOMEM;
+  }
+  const size_t w4_need = tf_bac::bac_v2_w4_bytes(img_w, img_h);
+  const int w4_stride = (int)tf_bac::round128((size_t)(img_w >> 2) + 64u);
+  if (f->bac_w4_ddr_bytes < w4_need) {
+    free(f->bac_w4_ddr);
+    f->bac_w4_ddr = (uint8_t*)tf_alloc(w4_need);
+    f->bac_w4_ddr_bytes = f->bac_w4_ddr ? w4_need : 0u;
+    if (!f->bac_w4_ddr) return TF_ERR_NOMEM;
+  }
+  if (!tf_bac::bac_v2_ctx_init_split(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                                     h_in, h_out, vtcm_ptr, vtcm_bytes,
+                                     f->bac_ddr_scr, f->bac_ddr_bytes, f->bac_w4_ddr, w4_stride)) {
+    return TF_ERR_NOMEM;
+  }
+  f->bac_w4_in_ddr = 1;
+  return 0;
+}
+
+size_t gen_ring_vtcm_need(int img_w, int ow, int threads, int R, bool bac, bool rot) {
+  const int w_p64 = tf_gen::round64_i(img_w);
+  const int ow_p64 = tf_gen::round64_i(ow);
+  const int n_xchunks = w_p64 >> 6;
+  const size_t shared = 4u * tf_gen::round128((size_t)w_p64 * 2u) + tf_gen::round128((size_t)n_xchunks * 2u) +
+                        tf_gen::round128((size_t)n_xchunks) + tf_gen::round128((size_t)n_xchunks * 128u) +
+                        32u * 128u + (bac ? 7u * 128u : 0u);
+  const size_t vg_plane_b = tf_gen::round128((size_t)ow_p64 * 2u + 128u);
+  size_t wo = 8u * vg_plane_b + 109u * 128u;
+  if (bac) wo += 4u * tf_gen::round128((size_t)w_p64 + 128u);
+  if (rot) wo += 16u * 128u;
+  const size_t work_total = (size_t)threads * tf_gen::round128(wo);
+  const size_t img_rsw = tf_gen::round128((size_t)(32 + img_w + 2) * 4u);
+  const size_t db_rsw = tf_gen::round128((size_t)(ow + 2) * 4u + 128u);
+  const size_t rings = 2u * tf_gen::round128((size_t)(R + 1) * img_rsw) +
+                       4u * tf_gen::round128((size_t)((R >> 1) + 1) * db_rsw);
+  const size_t rot_b = rot ? (size_t)32u * tf_gen::round128((size_t)img_w * 4u) : 0u;
+  return 128u + shared + work_total + rings + rot_b + 1024u;
+}
+
 void gen_reach_task(void* arg, int task, int) {
   tf_gen::gen_reach_rows(*(tf_gen::GenCtx*)arg, task);
 }
@@ -1462,40 +1755,117 @@ int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only
   prof_begin(f, st, nst);
   if (f->prof) {   // the VTCM layout: kind 254 records {region, start, end} in bytes from the VTCM base
     auto lay = [&](int idx, uint32_t a, uint32_t b) { prof_put(f, 254u << 16 | (uint32_t)idx, f->prof_t0 + a, f->prof_t0 + b); };
-    for (int k = 0; k < 3; k++) lay(k, f->l0_slot[k], f->l0_slot[k] + (uint32_t)pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
+    const int nl0 = f->vtcm_4m ? 2 : 3;
+    for (int k = 0; k < nl0; k++) lay(k, f->l0_slot[k], f->l0_slot[k] + (uint32_t)pass0_pad_bytes(f->lv[0].w, f->lv[0].h));
     lay(3, f->v_gather, f->v_gather + (uint32_t)T * GDST_PER_WORKER * 128);
     for (int L = 0; L < NL; L++) lay(16 + L, f->lv[L].v_ap, f->lv[L].v_end);
-    lay(4, f->v_work, f->v_work + (uint32_t)T * f->work_bytes);
+    if (f->vtcm_4m) lay(4, f->v_bvt, f->v_bvt + (uint32_t)T * f->bvt_stride);
+    else lay(4, f->v_work, f->v_work + (uint32_t)T * f->work_bytes);
     for (int s = 0; s < 2; s++) for (int L = 1; L < NL; L++) lay(32 + 8 * s + L, f->hi_slot[s][L], f->hi_slot[s][L] + (uint32_t)pass0_pad_bytes(f->lv[L].w, f->lv[L].h));
     for (int L = 0; L < NL; L++) prof_put(f, 253u << 16 | (uint32_t)L, f->prof_t0 + (uint32_t)f->lv[L].w, f->prof_t0 + (uint32_t)f->lv[L].h);
   }
   const uint64_t t0 = tf_ticks(), c0 = tf_pcycles();
   uint8_t* vt = f->vt;
-  // ---- where frame n goes: level 0 rotates over three images, levels 1-6 over two
+  // ---- where frame n goes: level 0 rotates over three images (2 VTCM + 3 DDR in 4 MB mode), levels 1-6 over two
   int c = 0;
   while ((f->hist >= 1 && c == f->l0_n1) || (f->hist >= 2 && c == f->l0_n2)) c++;
+  const int l0v_c = f->hist >= 1 ? 1 - f->l0v_n1 : 0;
   const int hc = f->hist >= 1 ? 1 - f->hi_n1 : 0;
-  f->cur_pad[0] = vt + f->l0_slot[c];
-  for (int L = 1; L < NL; L++) f->cur_pad[L] = vt + f->hi_slot[hc][L];
+  for (int i = 0; i < 4; i++) { f->load_src[i] = nullptr; f->load_dst[i] = nullptr; f->load_bytes[i] = 0; }
+  f->load_hi_prev = f->load_hi_cur = -1;
+  if (!f->vtcm_4m) {
+    f->cur_pad[0] = vt + f->l0_slot[c];
+    f->cur_pad_ddr[0] = nullptr;
+    for (int L = 1; L < NL; L++) { f->cur_pad[L] = vt + f->hi_slot[hc][L]; f->cur_pad_ddr[L] = nullptr; }
+  } else {
+    f->cur_pad[0] = f->vtcm_4m == 1 ? (vt + f->l0_slot[l0v_c]) : nullptr;
+    f->cur_pad_ddr[0] = f->l0_ddr[c];
+    for (int L = 1; L < NL; L++) { f->cur_pad[L] = vt + f->hi_slot[hc][L]; f->cur_pad_ddr[L] = f->hi_ddr[hc][L]; }
+  }
   ts_apply(f, ts_idx);
+  const size_t l0_bytes = pass0_pad_bytes(f->lv[0].w, f->lv[0].h);
+  const size_t l1_bytes = pass0_pad_bytes(f->lv[1].w, f->lv[1].h);
   if (gen_only) {   // the held pair: n = the newest frame (l0_n1, hi_n1), n-1 behind it (l0_n2, the other pyramid)
-    for (int L = 0; L < NL; L++) {
-      f->lv[L].pad_cur = vt + (L == 0 ? f->l0_slot[f->l0_n1] : f->hi_slot[f->hi_n1][L]);
-      f->lv[L].pad_prev = vt + (L == 0 ? f->l0_slot[f->l0_n2] : f->hi_slot[1 - f->hi_n1][L]);
+    if (!f->vtcm_4m) {
+      for (int L = 0; L < NL; L++) {
+        f->lv[L].pad_cur = vt + (L == 0 ? f->l0_slot[f->l0_n1] : f->hi_slot[f->hi_n1][L]);
+        f->lv[L].pad_prev = vt + (L == 0 ? f->l0_slot[f->l0_n2] : f->hi_slot[1 - f->hi_n1][L]);
+      }
+    } else if (f->vtcm_4m == 1) {
+      f->lv[0].pad_cur = vt + f->l0_slot[f->l0v_n1];
+      f->lv[0].pad_prev = vt + f->l0_slot[1 - f->l0v_n1];
+      for (int L = 1; L < NL; L++) {
+        f->lv[L].pad_cur = vt + f->hi_slot[f->hi_n1][L];
+        f->lv[L].pad_prev = vt + f->hi_slot[1 - f->hi_n1][L];
+      }
+      if (!(f->vtcm_valid & VTCM_V_L0)) {
+        f->load_src[0] = f->l0_ddr[f->l0_n2]; f->load_dst[0] = vt + f->l0_slot[1 - f->l0v_n1]; f->load_bytes[0] = l0_bytes;
+        f->load_src[1] = f->l0_ddr[f->l0_n1]; f->load_dst[1] = vt + f->l0_slot[f->l0v_n1];     f->load_bytes[1] = l0_bytes;
+      }
+      if (!(f->vtcm_valid & VTCM_V_HI)) {
+        f->load_src[2] = f->hi_ddr[1 - f->hi_n1][1]; f->load_dst[2] = vt + f->hi_slot[1 - f->hi_n1][1]; f->load_bytes[2] = l1_bytes;
+        f->load_src[3] = f->hi_ddr[f->hi_n1][1];     f->load_dst[3] = vt + f->hi_slot[f->hi_n1][1];     f->load_bytes[3] = l1_bytes;
+        f->load_hi_prev = 1 - f->hi_n1; f->load_hi_cur = f->hi_n1;
+      }
+    } else {   // 4M-Staged: Phase 1 loads hi, Phase 2 loads L0
+      f->lv[0].pad_prev = vt + f->l0_slot[0];
+      f->lv[0].pad_cur = vt + f->l0_slot[1];
+      for (int L = 1; L < NL; L++) {
+        f->lv[L].pad_cur = vt + f->hi_slot[f->hi_n1][L];
+        f->lv[L].pad_prev = vt + f->hi_slot[1 - f->hi_n1][L];
+      }
+      f->load_src[2] = f->hi_ddr[1 - f->hi_n1][1]; f->load_dst[2] = vt + f->hi_slot[1 - f->hi_n1][1]; f->load_bytes[2] = l1_bytes;
+      f->load_src[3] = f->hi_ddr[f->hi_n1][1];     f->load_dst[3] = vt + f->hi_slot[f->hi_n1][1];     f->load_bytes[3] = l1_bytes;
+      f->load_hi_prev = 1 - f->hi_n1; f->load_hi_cur = f->hi_n1;
+      f->load_src[0] = f->l0_ddr[f->l0_n2]; f->load_dst[0] = vt + f->l0_slot[0]; f->load_bytes[0] = l0_bytes;
+      f->load_src[1] = f->l0_ddr[f->l0_n1]; f->load_dst[1] = vt + f->l0_slot[1]; f->load_bytes[1] = l0_bytes;
     }
     for (int k = 0; k < NB; k++) f->beta_in[k] = f->bdense[k];
   } else if (gen) {
-    f->n1_pad0 = vt + f->l0_slot[f->l0_n1];
-    f->n2_pad0 = vt + f->l0_slot[f->hist >= 2 ? f->l0_n2 : f->l0_n1];   // the service's rule: n-2 = n-1 when not held
-    for (int L = 0; L < NL; L++) {
-      f->lv[L].pad_cur = f->cur_pad[L];
-      f->lv[L].pad_prev = L == 0 ? f->n1_pad0 : vt + f->hi_slot[f->hi_n1][L];
+    if (!f->vtcm_4m) {
+      f->n1_pad0 = vt + f->l0_slot[f->l0_n1];
+      f->n2_pad0 = vt + f->l0_slot[f->hist >= 2 ? f->l0_n2 : f->l0_n1];   // the service's rule: n-2 = n-1 when not held
+      for (int L = 0; L < NL; L++) {
+        f->lv[L].pad_cur = f->cur_pad[L];
+        f->lv[L].pad_prev = L == 0 ? f->n1_pad0 : vt + f->hi_slot[f->hi_n1][L];
+      }
+    } else if (f->vtcm_4m == 1) {
+      f->n1_pad0 = (f->vtcm_valid & VTCM_V_L0) ? (vt + f->l0_slot[f->l0v_n1]) : f->l0_ddr[f->l0_n1];
+      f->n2_pad0 = f->l0_ddr[f->hist >= 2 ? f->l0_n2 : f->l0_n1];
+      f->lv[0].pad_cur = f->cur_pad[0];
+      f->lv[0].pad_prev = vt + f->l0_slot[f->l0v_n1];
+      for (int L = 1; L < NL; L++) {
+        f->lv[L].pad_cur = f->cur_pad[L];
+        f->lv[L].pad_prev = vt + f->hi_slot[f->hi_n1][L];
+      }
+      if (!(f->vtcm_valid & VTCM_V_L0)) {
+        f->load_src[0] = f->l0_ddr[f->l0_n1]; f->load_dst[0] = vt + f->l0_slot[f->l0v_n1]; f->load_bytes[0] = l0_bytes;
+      }
+      if (!(f->vtcm_valid & VTCM_V_HI)) {
+        f->load_src[2] = f->hi_ddr[f->hi_n1][1]; f->load_dst[2] = vt + f->hi_slot[f->hi_n1][1]; f->load_bytes[2] = l1_bytes;
+        f->load_hi_prev = f->hi_n1;
+      }
+    } else {   // 4M-Staged: beta reads DDR; Phase 2 loads prev0 + cur0 from DDR into VTCM
+      f->n1_pad0 = f->l0_ddr[f->l0_n1];
+      f->n2_pad0 = f->l0_ddr[f->hist >= 2 ? f->l0_n2 : f->l0_n1];
+      f->lv[0].pad_prev = vt + f->l0_slot[0];
+      f->lv[0].pad_cur = vt + f->l0_slot[1];
+      for (int L = 1; L < NL; L++) {
+        f->lv[L].pad_cur = f->cur_pad[L];
+        f->lv[L].pad_prev = vt + f->hi_slot[f->hi_n1][L];
+      }
+      if (!(f->vtcm_valid & VTCM_V_HI)) {
+        f->load_src[2] = f->hi_ddr[f->hi_n1][1]; f->load_dst[2] = vt + f->hi_slot[f->hi_n1][1]; f->load_bytes[2] = l1_bytes;
+        f->load_hi_prev = f->hi_n1;
+      }
+      f->load_src[0] = f->l0_ddr[f->l0_n1]; f->load_dst[0] = vt + f->l0_slot[0]; f->load_bytes[0] = l0_bytes;
+      f->load_src[1] = f->l0_ddr[c];        f->load_dst[1] = vt + f->l0_slot[1]; f->load_bytes[1] = l0_bytes;
     }
     for (int k = 0; k < NB; k++) f->beta_in[k] = f->bdense[k];
   }
   int rc = 0;
   uint64_t a0 = tf_ticks();
-  if (!(f->debug_bits & 8192) || gen_only) {   // one dispatch over the dependency graph (debug 8192: the phases)
+  if (f->vtcm_4m || !(f->debug_bits & 8192) || gen_only) {   // one dispatch over the dependency graph (debug 8192: the phases, 8 MB only)
     rc = frame_graph(f, e, gen, st, gen_only);
   } else {
   // ---- alpha, level 0 (beta needs it whole)
@@ -1564,10 +1934,19 @@ int frame_run_core(tf_flow* f, tf_engine* e, int ts_idx, bool gen, bool gen_only
   }
   if (rc == TF_ERR_HVX) st[TFF_ST_HVX_FAIL] = 1;
   if (!rc && !gen_only) {   // frame n joins the history (a TFR_GEN_ONLY call added no frame)
-    f->l0_n2 = f->l0_n1; f->l0_n1 = c; f->hi_n1 = hc;
+    f->l0_n2 = f->l0_n1; f->l0_n1 = c; f->l0v_n1 = l0v_c; f->hi_n1 = hc;
     f->hist = f->hist >= 2 ? 2 : f->hist + 1;
   } else if (rc) {
     f->hist = 0;   // a failed call leaves no usable history
+    f->vtcm_valid = 0;
+  }
+  if (!rc && f->vtcm_4m) {
+    if (f->vtcm_4m == 1) {
+      f->vtcm_valid = gen ? (uint8_t)(VTCM_V_L0 | VTCM_V_HI | VTCM_V_AP0 | (f->vtcm_co0_ovl ? 0 : VTCM_V_APHI))
+                          : (uint8_t)(VTCM_V_L0 | VTCM_V_HI);
+    } else {
+      f->vtcm_valid = gen ? 0 : VTCM_V_HI;
+    }
   }
   f->gen_ready = gen && !rc;   // the pair a TFR_GEN_ONLY call may use: the one this call generated for (or held)
   st[TFR_ST_RAN] = gen && !rc;
@@ -1600,7 +1979,7 @@ extern "C" int tf_flow_run_frame(tf_flow* f, tf_engine* e, const uint8_t* in, in
   const bool gen_only = (flags & TFR_GEN_ONLY) != 0;
   if (gen_only && (flags & (TFR_RESET | TFR_ALPHA_ONLY))) return TF_ERR_ARGS;
   if (gen_only && (!f->gen_ready || f->hist < 2)) return TF_ERR_STATE;
-  if (flags & TFR_RESET) f->hist = 0;
+  if (flags & TFR_RESET) { f->hist = 0; f->vtcm_valid = 0; }
   const bool alpha_only = (flags & TFR_ALPHA_ONLY) != 0;
   const bool gen = gen_only || (!alpha_only && f->hist >= 1);
   for (int i = 0; i < 3; i++) {
@@ -1685,10 +2064,11 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (rc) return rc;
     uint8_t* h_in = f->bac_h[f->bac_h_idx];
     uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
-    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
-                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
-      return TF_ERR_NOMEM;
-    }
+    // On 4 MB VTCM, use transient v_gather (~28-167 KB) + split DDR scratch so persistent flow history stays intact.
+    uint8_t* b_vt = f->vtcm_4m ? (f->vt + f->v_gather) : (f->vt + f->gen_vtcm_off);
+    const size_t b_vb = f->vtcm_4m ? ((size_t)f->threads * GDST_PER_WORKER * 128u) : (size_t)f->gen_vtcm_bytes;
+    rc = bac_init_auto(f, img_w, img_h, h_in, h_out, b_vt, b_vb, f->vtcm_4m != 0);
+    if (rc) return rc;
     f->bac_ctx->w4_dst = out;
     f->bac_ctx->w4_stride = out_stride;
     const size_t rgbg_b = (size_t)f->bac_ctx->qw * (size_t)f->bac_ctx->qh * 4u;
@@ -1750,8 +2130,19 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     f->bac_w4_valid = 0;
     const uint64_t m0 = tf_ticks();
     tf_mip::MipRgbaPlan mp;
+    uint8_t* mip_vt = f->vt + f->gen_vtcm_off;
+    size_t mip_vb = f->gen_vtcm_bytes;
+    if (f->vtcm_4m) {
+      const int fast11 = (f->W == img_w && f->H == img_h && ris > 0.99999f && ris < 1.00001f) ? 1 : 0;
+      const size_t mip_need = tf_mip::mip_rgba_scratch_bytes(img_w, f->W, fast11, f->threads);
+      if (!f->vtcm_valid || f->gen_vtcm_off == 0 || f->gen_vtcm_bytes < mip_need) {
+        f->vtcm_valid = 0;
+        mip_vt = f->vt;
+        mip_vb = f->vtcm_need;
+      }
+    }
     if (!tf_mip::mip_rgba_plan_init(mp, cur, cur_stride, img_w, img_h, f->W, f->H, ris, f->mip_buf,
-                                    f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads)) {
+                                    mip_vt, mip_vb, f->threads)) {
       return TF_ERR_NOMEM;
     }
     rc = tf_pool_run(&e->pool, mip_stripe_task, &mp, mp.n_stripes);
@@ -1777,6 +2168,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
 
   if (flags & TFR_RESET) {
     f->hist = 0;
+    f->vtcm_valid = 0;
     f->bac_was_on = 0;
     if (do_bac) bac_ensure_state(f, img_w, img_h, true);
   }
@@ -1800,7 +2192,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
       uint8_t* h_in = f->bac_h[f->bac_h_idx];
       uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
       const uint32_t dag_free = f->flow_vtcm_end < f->vtcm_need ? (f->vtcm_need - f->flow_vtcm_end) : 0u;
-      if ((f->debug_bits & 8192) &&
+      if (!f->vtcm_4m && (f->debug_bits & 8192) &&
           tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
                                   h_in, h_out, f->vt + f->flow_vtcm_end, dag_free)) {
         f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
@@ -1836,10 +2228,12 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   } else if (bac_need_seq && st[TFR_ST_RAN]) {
     uint8_t* h_in = f->bac_h[f->bac_h_idx];
     uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
-    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
-                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
-      return TF_ERR_NOMEM;
-    }
+    // On 4 MB VTCM, use transient v_gather (~28-167 KB) + split DDR scratch + DDR w4 so persistent history stays intact
+    // and w4 survives TFR_GEN_ONLY even when Stage 3 reclaims the full 4 MB VTCM.
+    uint8_t* b_vt = f->vtcm_4m ? (f->vt + f->v_gather) : (f->vt + f->gen_vtcm_off);
+    const size_t b_vb = f->vtcm_4m ? ((size_t)f->threads * GDST_PER_WORKER * 128u) : (size_t)f->gen_vtcm_bytes;
+    rc = bac_init_auto(f, img_w, img_h, h_in, h_out, b_vt, b_vb, f->vtcm_4m != 0);
+    if (rc) return rc;
     f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
     f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
     BacBandArgV2 ba = {f->bac_ctx, nullptr, nullptr, nullptr, nullptr, f->threads, 0, 0};
@@ -1868,7 +2262,22 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     const float t = (ts_den == 0) ? 0.5f : ((float)ts_num / (float)ts_den);
     const Level& l0 = f->lv[0];
     const size_t w4_res = bac_ready ? f->bac_ctx->w4_reserve_bytes : 0u;
-    const size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
+    uint8_t* gen_vt = f->vt + f->gen_vtcm_off;
+    size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
+    if (f->vtcm_4m) {
+      const size_t full_avail = (f->vtcm_need > w4_res) ? (f->vtcm_need - w4_res) : 0u;
+      const size_t need_r128 = gen_ring_vtcm_need(img_w, l0.w, f->threads, 128, bac_ready, out_rot != 0);
+      const size_t need_r64 = gen_ring_vtcm_need(img_w, l0.w, f->threads, 64, bac_ready, out_rot != 0);
+      // Stay in the disjoint tail only if it matches the ring tier (R=128) achievable in the full 4 MB VTCM.
+      const size_t tail_need = (full_avail >= need_r128) ? need_r128 : need_r64;
+      if (f->vtcm_4m != 1 || f->gen_vtcm_off == 0 || gen_vtcm_avail < tail_need) {
+        // Reclaim the full 4 MB VTCM for Stage 3 so 1080p/1440p run at R=128 and 4K at R=64.
+        // Next flow call reloads prev (and cur on gen_only) from DDR backing stores.
+        f->vtcm_valid = 0;
+        gen_vt = f->vt;
+        gen_vtcm_avail = full_avail;
+      }
+    }
     int rot_strip_stride = 0;
     if (out_rot) {
       rot_strip_stride = (int)tf_gen::round128((size_t)img_w * 4u);
@@ -1888,7 +2297,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
                               l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
                               l0.w, l0.h, l0.ps16, t, ris,
-                              f->vt + f->gen_vtcm_off, gen_vtcm_avail, f->threads,
+                              gen_vt, gen_vtcm_avail, f->threads,
                               bac_ready ? f->bac_ctx->w4_vtcm : nullptr,
                               bac_ready ? f->bac_ctx->w4_vstride : 0,
                               bac_ready ? tf_bac::kBacRun4V2.exp_lut : nullptr,

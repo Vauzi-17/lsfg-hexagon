@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "chain_hvx.h"
+#include "chain_mask.h"
 
 namespace fc {
 
@@ -128,8 +129,8 @@ inline bool chain_plan(const uint8_t* blob, size_t n, ChainPlan& pl) {
     for (int x = 0; x < h.w; x++) pl.mtx[x] = taps(x, h.wm, h.w);
     pl.mtab = true;
   }
-  L.aps = (h.wm + 1 + 63) & ~63;
-  L.region = h.kind == 0 ? (uint32_t)h.hm * L.aps * 2 : 0;
+  L.aps = mask_stride(h.wm);
+  L.region = h.kind == 0 ? mask_region(L.aps, h.hm) : 0;
   return true;
 }
 
@@ -156,7 +157,7 @@ inline int chain_plan_copies(const ChainPlan& pl) {
       if (pl.conv[i][k]->reserved == 1) return 3;
   return pl.L.conv_copies == 3 ? 3 : 1;
 }
-inline size_t chain_mask_bytes(const ChainPlan& pl) { return pl.hd.kind == 0 ? (size_t)pl.L.region + 512 : 0; }
+inline size_t chain_mask_bytes(const ChainPlan& pl) { return pl.hd.kind == 0 ? mask_storage_bytes(pl.L.region) : 0; }
 inline size_t chain_f0_bytes(const ChainPlan& pl) { return pl.hd.kind == 0 ? (size_t)pl.hd.h * plane_stride_u16(pl.hd.w) : 0; }
 
 #ifdef __hexagon__

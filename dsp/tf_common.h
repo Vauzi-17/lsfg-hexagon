@@ -62,7 +62,7 @@ extern "C" {
 #define TFP_DUTY (1 << 12)
 int tf_power(void* ctx, int mode, int64_t* rc_out);
 
-// VTCM through the compute resource manager (tf_power.cpp). Returns the context id (0 = failed).
+// VTCM through the compute resource manager (tf_power.cpp). On success the lease owns ctx until release.
 typedef struct tf_vtcm {
   unsigned int ctx;
   void* ptr;
@@ -72,6 +72,8 @@ typedef struct tf_vtcm {
 } tf_vtcm;
 int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeout_us);
 int tf_vtcm_release(tf_vtcm* v);
+uint32_t tf_vtcm_budget(uint32_t cap);
+int tf_frame_vtcm_acquire(tf_vtcm* v, uint32_t cap);
 #ifdef __cplusplus
 }
 #endif

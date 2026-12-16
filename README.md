@@ -20,7 +20,13 @@ contains none of their code or data, and reads the weights from the user's own `
 | A stock AYN Thor | The NPU is switched off |
 | Newer NPUs (8 Gen 3, 8 Elite, 8 Elite Gen 5) | Same output in Qualcomm's simulator, no device tried |
 | Snapdragon 8 Elite handhelds | Apps can't load Qualcomm's NPU library on two of them, according to another project |
-| Others | Not tested. The NPU needs 8 MB of fast memory (VTCM) |
+| Poco F6 (Snapdragon 8s Gen 3, SM8635) | [Contributor tested the 4 MB path with a modified DroidDeck build](https://github.com/daniel-h-0/lsfg-hexagon/pull/1) |
+| Others | Not tested |
+
+The engine requests 8 MB of fast memory (VTCM) when available. With 4 MB it keeps frame history in system memory
+and loads it into VTCM as needed. Each request requires a single page because the DSP's vector gathers cannot cross
+page boundaries. The probe checks total capacity. Opening a session can still fail if the memory is fragmented
+or the selected flow size and worker count do not fit.
 
 ## What's in it
 

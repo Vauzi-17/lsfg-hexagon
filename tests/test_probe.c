@@ -52,11 +52,11 @@ static const lsfg_npu_rpc transport = {"stand-in", session_control, handle_open,
 
 /* ---- End-to-end mock for Tier 1 (FD slot 0, FP16, 6-HVX auto-scale, dynamic corner) & Tier 2 ---- */
 static struct {
-    int last_threads, last_out_f16, last_corner, power_calls;
+    int last_threads, last_out_f16, last_corner, last_vtcm_cap, power_calls;
     int fd_maps, fd_unmaps, fdop_maps, fdop_unmaps, fdop_unmap_all;
     int frun_calls, frun_fd_calls, frame_gen_fd_calls;
-    int frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc, fdop_unmap_rc;
-    int64_t hvx;
+    int eopen_rc, frun_fd_rc, mmap_fail_next, mmap_require_nomap, fdop_map_rc, fdop_unmap_rc;
+    int64_t hvx, vtcm_bytes;
     void *blocks[16]; int fds[16];
 } t2m;
 
@@ -103,7 +103,11 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
     if (method == LSFG_NPU_MID_BENCH) {
         const uint32_t *p = args[0].buf.pv;
         int64_t *res = args[2].buf.pv;
-        if (p[0] == TFB_INFO) { res[0] = t2m.hvx; res[1] = 0; res[2] = 8 << 20; res[3] = 8 << 20; return 0; }
+        if (p[0] == TFB_INFO) {
+            const int64_t vb = t2m.vtcm_bytes ? t2m.vtcm_bytes : (8 << 20);
+            res[0] = t2m.hvx; res[1] = 0; res[2] = vb; res[3] = vb;
+            return 0;
+        }
         if (p[0] == TFB_ENGINE_POWER) {
             const int *a = args[1].buf.pv;
             t2m.last_corner = (a[0] >> 4) & 0xf;
@@ -115,9 +119,15 @@ static int t2m_invoke(uint64_t h, uint32_t scalars, lsfg_npu_rpc_arg *args) {
     }
     if (method == LSFG_NPU_MID_EOPEN) {
         const int *cfg = args[1].buf.pv;
+        int64_t *info = args[3].buf.pv;
         t2m.last_threads = cfg[5];
+        t2m.last_vtcm_cap = cfg[7];
         t2m.last_corner = (cfg[9] >> 4) & 0xf;
         t2m.last_out_f16 = cfg[11];
+        if (t2m.eopen_rc) return t2m.eopen_rc;
+        const int64_t vb = t2m.vtcm_bytes ? t2m.vtcm_bytes : (8 << 20);
+        const int64_t acq = (cfg[7] > 0 && cfg[7] < vb) ? cfg[7] : vb;
+        if (info && args[3].buf.nLen >= 12 * sizeof(int64_t)) info[8] = acq;
         return 0;
     }
     if (method == LSFG_NPU_MID_ECLOSE) return 0;
@@ -282,6 +292,7 @@ static void test_tier1_tier2_local(void) {
         lsfg_npu_engine_default_options(&fo);
         char err[128] = {0};
         assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0);
+        assert(lsfg_npu_engine_vtcm_bytes(eng) == (8u << 20));
         int offs[8] = {0};
         int gargs[TFG_ARGS_N] = {0};
         assert(lsfg_npu_engine_frame_fd(eng, -1, 0, 0, -1, 0, 0, offs, TFR_GEN_ONLY, NULL, -1) == LSFG_NPU_AEE_EBADPARM);
@@ -295,6 +306,27 @@ static void test_tier1_tier2_local(void) {
         assert(lsfg_npu_engine_frame_gen_fd(eng, gargs, st, 1) == 0);
         assert(st[0] == 38400 && st[1] == 0x55AA1234LL);
         lsfg_npu_engine_close(eng);
+
+        /* 4 MB VTCM device + vtcm_bytes option forwarding + distinct 0x7f04 / 0x7f02 errors */
+        t2m.vtcm_bytes = 4 << 20;
+        t2m.hvx = 4 << 8;
+        fo.threads = 0;
+        fo.vtcm_bytes = 4 << 20;
+        assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0);
+        assert(t2m.last_threads == 4 && t2m.last_vtcm_cap == (4 << 20));
+        assert(lsfg_npu_engine_vtcm_bytes(eng) == (4u << 20));
+        lsfg_npu_engine_close(eng);
+
+        t2m.eopen_rc = 0x7f04;
+        err[0] = 0;
+        assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0x7f04);
+        assert(strstr(err, "VTCM") != NULL);
+        t2m.eopen_rc = 0x7f02;
+        err[0] = 0;
+        assert(lsfg_npu_engine_open_frame(&t2m_rpc, &eng, 256, 256, ppath, &fo, err, sizeof err) == 0x7f02);
+        assert(strstr(err, "does not fit") != NULL);
+        t2m.eopen_rc = 0;
+        t2m.vtcm_bytes = 0;
     }
 
     unlink(ppath);
@@ -427,8 +459,12 @@ int main(int argc, char **argv) {
     /* the answer comes from what the DSP reports, not from its model: too little, enough, and more than today's */
     hvx_units = 0; vtcm_bytes = 8 << 20;
     assert(probe(installed) == LSFG_NPU_LOCAL_DSP_UNSUITABLE);
-    hvx_units = 4 << 8; vtcm_bytes = 4 << 20;
+    hvx_units = 4 << 8; vtcm_bytes = 0;
     assert(probe(installed) == LSFG_NPU_LOCAL_DSP_UNSUITABLE);
+    hvx_units = 4 << 8; vtcm_bytes = 2 << 20;
+    assert(probe(installed) == LSFG_NPU_LOCAL_DSP_UNSUITABLE);
+    hvx_units = 4 << 8; vtcm_bytes = 4 << 20;
+    assert(probe(installed) == LSFG_NPU_LOCAL_OK && sessions == 1 && opens == 1 && invokes == 1);
     hvx_units = 4 << 8; vtcm_bytes = 8 << 20;
     assert(probe(installed) == LSFG_NPU_LOCAL_OK && sessions == 1 && opens == 1 && invokes == 1);
     hvx_units = 8 << 8 | 8; vtcm_bytes = 64 << 20;

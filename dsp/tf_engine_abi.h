@@ -9,7 +9,7 @@ enum {
   TFE_CFG_W, TFE_CFG_H, TFE_CFG_C,   // input plane width, height, plane count
   TFE_CFG_THREADS,          // workers (1..8)
   TFE_CFG_HOLD_HVX,         // 1: workers hold HVX for the engine's lifetime, 0: per run
-  TFE_CFG_VTCM_BYTES,       // VTCM to acquire (0 = none); per-worker slices are carved from its end
+  TFE_CFG_VTCM_BYTES,       // FLOW / FRAME: VTCM cap in bytes (0 = auto). UPSAMPLE2X: bytes to acquire (0 = none).
   TFE_CFG_BAND_ROWS,        // rows per task (0 = automatic)
   TFE_CFG_POWER,            // power mode to vote at open (0 none, 1 service setup)
   TFE_CFG_VTCM_PER_RUN,     // 1: acquire VTCM at the start of every run and release it at the end

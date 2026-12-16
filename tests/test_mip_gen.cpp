@@ -6,6 +6,7 @@
 #include "mip_rgba_hvx.h"
 #include "gen_hvx.h"
 #include "bacteria_hvx_v2.h"
+#include "chain_mask.h"
 
 #include <algorithm>
 #include <cmath>
@@ -658,9 +659,8 @@ void test_vtcm_layout_math() {
     const size_t plane = round128((size_t)(hc + 2) * (size_t)(wc + 2) * 4u);
     return 2u * plane + 256u;
   };
-  auto mask_bytes = [&](int wm, int hm) -> size_t {
-    const size_t aps = ((size_t)(wm + 1) + 63u) & ~(size_t)63u;
-    return (size_t)hm * aps * 2u + 256u;
+  auto mask_bytes = [](int wm, int hm) -> size_t {
+    return fc::mask_storage_bytes(fc::mask_region(fc::mask_stride(wm), hm));
   };
   auto plane_u8 = [](int w) -> size_t { return 128u + (((size_t)4 * w + 511u) & ~(size_t)511u) + 128u; };
   auto alpha_scr = [&](int w1, int w2) -> size_t {
@@ -712,6 +712,84 @@ void test_vtcm_layout_math() {
     CHECK(gen_bytes >= (2500u * 1024u), "VTCM %s: gen_vtcm_bytes=%u too small", c.name, gen_bytes);
     std::printf("  vtcm %-14s: l0_p0=%d end=%u/%u (slack %u KB) gen_arena=%.2f MB\n",
                 c.name, l0_in_page0 ? 1 : 0, o, TOTAL, (TOTAL - o) / 1024u, (double)gen_bytes / (double)MB);
+  }
+
+  // 4 MB VTCM cascade (Snapdragon 8s Gen 3 / SM8635) matching frame_open()
+  constexpr uint32_t TOTAL_4M = 4 * MB;
+  struct Cfg4 { const char* name; int fw, fh; int threads; int expect_mode; int expect_ovl; };
+  const Cfg4 cfgs4[] = {
+    {"4M_720p_T2",      1280,  720, 2, 1, 0}, {"4M_720p_T4",      1280,  720, 4, 1, 0}, {"4M_720p_T6",      1280,  720, 6, 1, 0},
+    {"4M_1080p0.75_T4", 1440,  810, 4, 1, 0}, {"4M_1080p0.8_T4",  1536,  864, 4, 1, 0}, {"4M_1080p0.8_T6",  1536,  864, 6, 1, 0},
+    {"4M_900p_T4",      1600,  900, 4, 1, 0},
+    {"4M_1080p_T2",     1920, 1080, 2, 1, 0}, {"4M_1080p_T4",     1920, 1080, 4, 1, 1}, {"4M_1080p_T6",     1920, 1080, 6, 1, 1},
+    {"4M_1920x1200_T4", 1920, 1200, 4, 2, 1}, {"4M_2160x1080_T4", 2160, 1080, 4, 2, 1},
+    {"4M_2400x1080_T4", 2400, 1080, 4, 2, 1}, {"4M_2560x1080_T4", 2560, 1080, 4, 2, 1},
+    {"4M_2048x1152_T4", 2048, 1152, 4, 2, 1}, {"4M_2560x1080_T6", 2560, 1080, 6, 2, 1},
+    // Four workers, staged L0. The second case exceeds the lease by exactly 256 bytes.
+    {"4M_2604x1080_T4", 2604, 1080, 4, 2, 1}, {"4M_2608x1080_T4", 2608, 1080, 4, 0, 0},
+  };
+  for (const auto& c : cfgs4) {
+    int w[7], h[7];
+    for (int L = 0; L < 7; L++) {
+      const int h0 = c.fh >> L, w0 = c.fw >> L;
+      const int h1 = (h0 + 1) / 2, w1 = (w0 + 1) / 2;
+      h[L] = (h1 + 1) / 2; w[L] = (w1 + 1) / 2;
+    }
+    uint32_t o = 0;
+    auto take = [&](size_t n) { uint32_t r = o; o += (uint32_t)((n + VSLACK + 127u) & ~(size_t)127u); return r; };
+    const uint32_t bvt_stride = (uint32_t)round128(8u * 128u + 1152u);
+    take((size_t)c.threads * (182u + 4u + 32u) * 128u);
+    take((size_t)c.threads * bvt_stride);
+    const uint32_t scratch = o;
+    for (int k = 0; k < 2; k++) take(pass0_pad_bytes(w[0], h[0]));
+    for (int s = 0; s < 2; s++)
+      for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
+    take(mask_bytes(w[0], h[0]));
+    const uint32_t o_ap_hi = o;
+    for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
+    const uint32_t o_after_ap = o;
+    take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+    const uint32_t o_co1_end = o;
+    take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+    const uint32_t o_disj = o;
+
+    int mode = 0, ovl = 0;
+    uint32_t end = 0, gen_tail = 0;
+    if (o_disj <= TOTAL_4M) {
+      // With disjoint regions the gather and beta scratch follows the persistent masks.
+      mode = 1; ovl = 0; end = o_disj; gen_tail = TOTAL_4M - (o_after_ap - scratch);
+    } else {
+      o = o_ap_hi;
+      take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+      const uint32_t o_ovl = std::max(o_co1_end, o);
+      if (o_ovl <= TOTAL_4M) {
+        mode = 1; ovl = 1; end = o_ovl; gen_tail = TOTAL_4M - (o_ap_hi - scratch);
+      } else {
+        o = scratch;
+        for (int s = 0; s < 2; s++)
+          for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
+        for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
+        take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
+        const uint32_t o_p1 = o;
+        o = scratch;
+        for (int k = 0; k < 2; k++) take(pass0_pad_bytes(w[0], h[0]));
+        take(mask_bytes(w[0], h[0]));
+        take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
+        const uint32_t o_p2 = o;
+        end = std::max(o_p1, o_p2);
+        mode = 2; ovl = 1; gen_tail = TOTAL_4M;
+      }
+    }
+    if (!c.expect_mode) {
+      CHECK(end == TOTAL_4M + 256u, "4M VTCM %s: expected a 256-byte overflow, got end=%u", c.name, end);
+      continue;
+    }
+    CHECK(end <= TOTAL_4M, "4M VTCM %s: overflow (%u > %u)", c.name, end, TOTAL_4M);
+    if (end > TOTAL_4M) continue;
+    CHECK(mode == c.expect_mode && ovl == c.expect_ovl,
+          "4M VTCM %s: got mode=%d ovl=%d, expected %d/%d", c.name, mode, ovl, c.expect_mode, c.expect_ovl);
+    std::printf("  vtcm %-16s: mode=%d ovl=%d end=%u/%u (slack %u KB) tail=%u KB\n",
+                c.name, mode, ovl, end, TOTAL_4M, (TOTAL_4M - end) / 1024u, gen_tail / 1024u);
   }
 }
 
@@ -816,6 +894,115 @@ void test_bacteria_hvx() {
     CHECK(diff == 0, "fused BacterIA rot=%d differed from rot=0 on %d px", rot, diff);
   }
   std::printf("  bacteria_hvx [320x180 T=4]: hud_w4=%.1f bg_w4=%.1f fused rot=0/1/3 exact\n", hud_mean, bg_mean);
+
+  // Split VTCM (~24 KB) + DDR scratch + DDR w4 must match all-VTCM bit-for-bit across recurrent steps and fused gen!
+  {
+    const size_t vmin = tf_bac::bac_v2_vtcm_min_bytes(threads);
+    CHECK(vmin <= 32u * 1024u, "bac_v2_vtcm_min_bytes(%d)=%zu > 32 KB", threads, vmin);
+    std::vector<uint8_t> vt_small(32u * 1024u + 256u, 0);
+    uint8_t* vt_p = (uint8_t*)(((uintptr_t)vt_small.data() + 127u) & ~(uintptr_t)127u);
+    const size_t ddr_b = tf_bac::bac_v2_ddr_scratch_bytes(W, H, threads);
+    const size_t w4_b = tf_bac::bac_v2_w4_bytes(W, H);
+    const int w4_s = (int)tf_bac::round128((size_t)(W >> 2) + 64u);
+    std::vector<uint8_t> ddr_scr(ddr_b + 256u, 0), w4_ddr_buf(w4_b + 256u, 0);
+    uint8_t* ddr_p = (uint8_t*)(((uintptr_t)ddr_scr.data() + 127u) & ~(uintptr_t)127u);
+    uint8_t* w4_p = (uint8_t*)(((uintptr_t)w4_ddr_buf.data() + 127u) & ~(uintptr_t)127u);
+    std::vector<uint8_t> hs0(sb, 128), hs1(sb, 128);
+    auto sctx = std::make_unique<tf_bac::BacCtxV2>();
+    for (int step = 0; step < 3; step++) {
+      uint8_t* hin = (step & 1) ? hs1.data() : hs0.data();
+      uint8_t* hout = (step & 1) ? hs0.data() : hs1.data();
+      CHECK(tf_bac::bac_v2_ctx_init_split(*sctx, &tf_bac::kBacRun4V2, 2, W, H, threads, hin, hout,
+                                          vt_p, 32u * 1024u, ddr_p, ddr_b, w4_p, w4_s),
+            "bac_v2_ctx_init_split step %d failed", step);
+      sctx->prev = prev.data(); sctx->prev_stride = stride;
+      sctx->cur = cur.data(); sctx->cur_stride = stride;
+      for (int qy = 0; qy < qh; qy++) tf_bac::bac_v2_pool_qrow(*sctx, qy);
+      std::vector<std::thread> pool;
+      for (int w = 0; w < threads; w++) {
+        const int y0 = (qh * w) / threads, y1 = (qh * (w + 1)) / threads;
+        pool.emplace_back([&, y0, y1, w]() { tf_bac::bac_v2_cnn_band(*sctx, y0, y1, w); });
+      }
+      for (auto& th : pool) th.join();
+    }
+    int w4_diff = 0;
+    for (int qy = 0; qy < qh; qy++)
+      for (int qx = 0; qx < qw; qx++)
+        if (sctx->w4_vtcm[(size_t)qy * sctx->w4_vstride + qx] != bctx->w4_vtcm[(size_t)qy * bctx->w4_vstride + qx]) w4_diff++;
+    CHECK(w4_diff == 0, "split BacterIA w4 differed from all-VTCM on %d pixels", w4_diff);
+    CHECK(std::memcmp(hs0.data(), h0.data(), sb) == 0 && std::memcmp(hs1.data(), h1.data(), sb) == 0,
+          "split BacterIA recurrent state differed from all-VTCM");
+
+    // Fused gen reading DDR w4 must match all-VTCM fused gen bit-for-bit
+    std::vector<uint8_t> out_ddr((size_t)H * stride, 0);
+    auto gd = std::make_unique<tf_gen::GenCtx>();
+    CHECK(tf_gen::gen_ctx_init(*gd, prev.data(), stride, cur.data(), stride,
+                               out_ddr.data(), stride, W, H,
+                               ff.g_ptr(), ff.da_ptr(), ff.db_ptr(), ow, oh, ff.ps16,
+                               0.5f, 1.0f, vtcm.data(), vtcm.size(), threads,
+                               sctx->w4_vtcm, sctx->w4_vstride, tf_bac::kBacRun4V2.exp_lut),
+          "fused gen_ctx_init with DDR w4 failed");
+    {
+      std::vector<std::thread> pool;
+      for (int w = 0; w < threads; w++) pool.emplace_back([&, w]() { tf_gen::gen_worker_loop(gd.get(), w); });
+      for (auto& th : pool) th.join();
+    }
+    CHECK(std::memcmp(out_ddr.data(), out0.data(), out0.size()) == 0,
+          "fused gen with DDR w4 differed from VTCM w4");
+
+    // Verify split BacterIA init at 1080p and 1440p with only 32 KB VTCM
+    for (auto res : {std::pair<int,int>{1920, 1080}, std::pair<int,int>{2560, 1440}}) {
+      const size_t sb2 = tf_bac::bac_state_bytes(res.first, res.second);
+      const size_t db2 = tf_bac::bac_v2_ddr_scratch_bytes(res.first, res.second, 6);
+      const size_t wb2 = tf_bac::bac_v2_w4_bytes(res.first, res.second);
+      const int w4_s2 = (int)tf_bac::round128((size_t)(res.first >> 2) + 64u);
+      std::vector<uint8_t> dh(sb2, 128), dd(db2 + 256u, 0), dw(wb2 + 256u, 0);
+      uint8_t* dp = (uint8_t*)(((uintptr_t)dd.data() + 127u) & ~(uintptr_t)127u);
+      uint8_t* wp = (uint8_t*)(((uintptr_t)dw.data() + 127u) & ~(uintptr_t)127u);
+      auto b2 = std::make_unique<tf_bac::BacCtxV2>();
+      CHECK(tf_bac::bac_v2_ctx_init_split(*b2, &tf_bac::kBacRun4V2, 2, res.first, res.second, 6,
+                                          dh.data(), dh.data(), vt_p, 32u * 1024u, dp, db2, wp, w4_s2),
+            "bac_v2_ctx_init_split %dx%d T=6 failed", res.first, res.second);
+    }
+    std::printf("  bacteria_hvx_split [320x180 T=4, 1080p/1440p T=6]: vtcm_min=%zu B, bit-exact with all-VTCM\n", vmin);
+  }
+}
+
+void test_gen_4mb_vtcm() {
+  constexpr size_t FULL_4M = 4u << 20;
+  std::vector<uint8_t> vbuf(FULL_4M + 256u, 0);
+  uint8_t* vt = (uint8_t*)(((uintptr_t)vbuf.data() + 127u) & ~(uintptr_t)127u);
+  struct Case { const char* name; int w, h, ow, oh, threads, expect_R; };
+  const Case cases[] = {
+    {"4M_1080p_T4", 1920, 1080, 480, 270, 4, 128},
+    {"4M_1440p_T4", 2560, 1440, 480, 270, 4, 128},
+    {"4M_4K_T4",    3840, 2160, 480, 270, 4,  64},
+  };
+  for (const auto& c : cases) {
+    const int ps16 = plane_stride_u16_ref(c.ow);
+    std::vector<uint8_t> dummy_img(64, 0), dummy_flow(64, 0);
+    const size_t w4_b = tf_bac::bac_v2_w4_bytes(c.w, c.h);
+    std::vector<uint8_t> w4_ddr(w4_b + 256u, 0);
+    uint8_t* w4_p = (uint8_t*)(((uintptr_t)w4_ddr.data() + 127u) & ~(uintptr_t)127u);
+    const int w4_s = (int)tf_gen::round128((size_t)(c.w >> 2) + 64u);
+    for (int rot : {0, 1}) {
+      auto ctx = std::make_unique<tf_gen::GenCtx>();
+      const int sstride = (int)tf_gen::round128((size_t)c.w * 4u);
+      std::vector<uint8_t> strip(rot ? (128u + 128u * (size_t)sstride) : 64u, 0);
+      uint8_t* sptr = rot ? (uint8_t*)(((uintptr_t)strip.data() + 127u) & ~(uintptr_t)127u) : nullptr;
+      const bool ok = tf_gen::gen_ctx_init(*ctx, dummy_img.data(), c.w * 4, dummy_img.data(), c.w * 4,
+                                           dummy_img.data(), rot ? c.h * 4 : c.w * 4, c.w, c.h,
+                                           dummy_flow.data(), dummy_flow.data(), dummy_flow.data(),
+                                           c.ow, c.oh, ps16, 0.5f, (float)c.w / (float)(c.ow * 4),
+                                           vt, FULL_4M, c.threads, w4_p, w4_s, tf_bac::kBacRun4V2.exp_lut,
+                                           rot, sptr, rot ? sstride : 0);
+      CHECK(ok, "%s rot=%d: gen_ctx_init on 4 MB VTCM failed", c.name, rot);
+      if (ok) CHECK(ctx->R == c.expect_R, "%s rot=%d: got R=%d, expected %d", c.name, rot, ctx->R, c.expect_R);
+      if (ok && rot == 0)
+        std::printf("  gen_4mb %-12s [%dx%d T=%d]: R=%d/%d core=%d halo=%d (DDR w4)\n",
+                    c.name, c.w, c.h, c.threads, ctx->R, ctx->R_db, ctx->core_h, ctx->halo);
+    }
+  }
 }
 
 // The HUD hold in a frame whose windows moved: a pan, with a still part on the left that carries the hold's full
@@ -932,6 +1119,9 @@ int main() {
 
   std::printf("\n=== BacterIA V2 (bacteria_hvx_v2.h + fused gen) Verification ===\n");
   test_bacteria_hvx();
+
+  std::printf("\n=== Full-4MB VTCM Generate Init Verification ===\n");
+  test_gen_4mb_vtcm();
 
   std::printf("\n=== The HUD hold under moved windows ===\n");
   test_hold_pan("pan_540p_t1_3",  960, 540, 240, 135, 1.0f / 3.0f, 1.25f, PAT_PAN,      4, 4, VTCM_ARENA);
