@@ -6,6 +6,7 @@
 #include "mip_rgba_hvx.h"
 #include "gen_hvx.h"
 #include "bacteria_hvx_v2.h"
+#include "chain_mask.h"
 
 #include <algorithm>
 #include <cmath>
@@ -658,9 +659,8 @@ void test_vtcm_layout_math() {
     const size_t plane = round128((size_t)(hc + 2) * (size_t)(wc + 2) * 4u);
     return 2u * plane + 256u;
   };
-  auto mask_bytes = [&](int wm, int hm) -> size_t {
-    const size_t aps = ((size_t)(wm + 1) + 63u) & ~(size_t)63u;
-    return (size_t)hm * aps * 2u + 256u;
+  auto mask_bytes = [](int wm, int hm) -> size_t {
+    return fc::mask_storage_bytes(fc::mask_region(fc::mask_stride(wm), hm));
   };
   auto plane_u8 = [](int w) -> size_t { return 128u + (((size_t)4 * w + 511u) & ~(size_t)511u) + 128u; };
   auto alpha_scr = [&](int w1, int w2) -> size_t {
@@ -725,6 +725,8 @@ void test_vtcm_layout_math() {
     {"4M_1920x1200_T4", 1920, 1200, 4, 2, 1}, {"4M_2160x1080_T4", 2160, 1080, 4, 2, 1},
     {"4M_2400x1080_T4", 2400, 1080, 4, 2, 1}, {"4M_2560x1080_T4", 2560, 1080, 4, 2, 1},
     {"4M_2048x1152_T4", 2048, 1152, 4, 2, 1}, {"4M_2560x1080_T6", 2560, 1080, 6, 2, 1},
+    // Four workers, staged L0. The second case exceeds the lease by exactly 256 bytes.
+    {"4M_2604x1080_T4", 2604, 1080, 4, 2, 1}, {"4M_2608x1080_T4", 2608, 1080, 4, 0, 0},
   };
   for (const auto& c : cfgs4) {
     int w[7], h[7];
@@ -738,7 +740,7 @@ void test_vtcm_layout_math() {
     const uint32_t bvt_stride = (uint32_t)round128(8u * 128u + 1152u);
     take((size_t)c.threads * (182u + 4u + 32u) * 128u);
     take((size_t)c.threads * bvt_stride);
-    const uint32_t o_phase = o;
+    const uint32_t scratch = o;
     for (int k = 0; k < 2; k++) take(pass0_pad_bytes(w[0], h[0]));
     for (int s = 0; s < 2; s++)
       for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
@@ -754,30 +756,36 @@ void test_vtcm_layout_math() {
     int mode = 0, ovl = 0;
     uint32_t end = 0, gen_tail = 0;
     if (o_disj <= TOTAL_4M) {
-      mode = 1; ovl = 0; end = o_disj; gen_tail = TOTAL_4M - o_after_ap;
+      // With disjoint regions the gather and beta scratch follows the persistent masks.
+      mode = 1; ovl = 0; end = o_disj; gen_tail = TOTAL_4M - (o_after_ap - scratch);
     } else {
       o = o_ap_hi;
       take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
       const uint32_t o_ovl = std::max(o_co1_end, o);
       if (o_ovl <= TOTAL_4M) {
-        mode = 1; ovl = 1; end = o_ovl; gen_tail = 0;
+        mode = 1; ovl = 1; end = o_ovl; gen_tail = TOTAL_4M - (o_ap_hi - scratch);
       } else {
-        o = o_phase;
+        o = scratch;
         for (int s = 0; s < 2; s++)
           for (int L = 1; L < 7; L++) take(pass0_pad_bytes(w[L], h[L]));
         for (int L = 1; L < 7; L++) take(mask_bytes(w[0] >> (L < 6 ? L : 5), h[0] >> (L < 6 ? L : 5)));
         take(coarse_bytes(w[2], h[2])); take(coarse_bytes(w[2], h[2]));
         const uint32_t o_p1 = o;
-        o = o_phase;
+        o = scratch;
         for (int k = 0; k < 2; k++) take(pass0_pad_bytes(w[0], h[0]));
         take(mask_bytes(w[0], h[0]));
         take(coarse_bytes(w[1], h[1])); take(coarse_bytes(w[1], h[1]));
         const uint32_t o_p2 = o;
         end = std::max(o_p1, o_p2);
-        mode = 2; ovl = 1; gen_tail = 0;
+        mode = 2; ovl = 1; gen_tail = TOTAL_4M;
       }
     }
+    if (!c.expect_mode) {
+      CHECK(end == TOTAL_4M + 256u, "4M VTCM %s: expected a 256-byte overflow, got end=%u", c.name, end);
+      continue;
+    }
     CHECK(end <= TOTAL_4M, "4M VTCM %s: overflow (%u > %u)", c.name, end, TOTAL_4M);
+    if (end > TOTAL_4M) continue;
     CHECK(mode == c.expect_mode && ovl == c.expect_ovl,
           "4M VTCM %s: got mode=%d ovl=%d, expected %d/%d", c.name, mode, ovl, c.expect_mode, c.expect_ovl);
     std::printf("  vtcm %-16s: mode=%d ovl=%d end=%u/%u (slack %u KB) tail=%u KB\n",
