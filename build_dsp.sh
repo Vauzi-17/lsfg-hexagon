@@ -7,12 +7,14 @@
 # same file. LLD and READELF name other tools than the defaults.
 set -euo pipefail
 CLANG=${CLANG:-clang++-18}
+# Hexagon architecture to build for (default v73, as upstream). HEX_ARCH=v69 targets Snapdragon 7+ Gen 2 / 8+ Gen 1 class CDSPs.
+HEX_ARCH=${HEX_ARCH:-v73}
 LLD=${LLD:-$("$CLANG" -print-prog-name=ld.lld)}
 READELF=${READELF:-readelf}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "${1:-$HERE/out}" && cd "${1:-$HERE/out}" && pwd)
 WORK=$(mktemp -d "$OUT/build.XXXXXX"); trap 'rm -rf "$WORK"' EXIT
-FLAGS=(--target=hexagon-unknown-none-elf -mv73 -mhvx -mhvx-length=128B -G0 -fpic -O2 -fdata-sections -fvisibility=hidden
+FLAGS=(--target=hexagon-unknown-none-elf -m"$HEX_ARCH" -mhvx -mhvx-length=128B -G0 -fpic -O2 -fdata-sections -fvisibility=hidden
        -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fno-builtin-memmove -nostdlibinc
        -I"$HERE/dsp/sys" -I"$HERE/dsp" -I"$HERE/dsp/kernels" -Wall -Wno-unused-function ${EXTRA:-})
 cd "$HERE/dsp"   # (names without a folder of this machine)
